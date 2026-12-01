@@ -88,7 +88,7 @@ pub async fn execute_create_table(
     Ok(())
 }
 
-pub async fn execute_create_temp_table(
+pub async fn execute_create_unlogged_table(
     client: &Client,
     table: &str,
     columns: &[ColumnSpec],
@@ -97,11 +97,30 @@ pub async fn execute_create_temp_table(
         .iter()
         .map(map_colspec_to_pg_ddl)
         .collect::<Vec<String>>();
-    let mut ddl = format!("CREATE TEMP TABLE {} (", table);
+    let mut ddl = format!("CREATE UNLOGGED TABLE {} (", table);
     let fields_ddl = col_ddl.join(", ");
     ddl.push_str(&fields_ddl);
     ddl.push_str(");");
     client.batch_execute(&ddl).await?;
+    Ok(())
+}
+
+pub async fn execute_insert_select(
+    client: &Client,
+    source: &str,
+    target: &str,
+    columns: &[ColumnSpec],
+) -> Result<(), anyhow::Error> {
+    let cols = columns
+        .iter()
+        .map(|col| col.name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert = format!(
+        "INSERT INTO {} ({}) SELECT {} FROM {}",
+        target, cols, cols, source
+    );
+    client.batch_execute(&insert).await?;
     Ok(())
 }
 

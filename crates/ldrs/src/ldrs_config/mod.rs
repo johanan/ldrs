@@ -14,7 +14,6 @@ use ldrs_core::plan::{
 };
 use ldrs_delta::{MergeConfig, TxnConfig};
 use ldrs_parquet::FileNamer;
-use ldrs_postgres::check_for_role;
 use ldrs_storage::join_into_url;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -351,10 +350,7 @@ pub async fn execute_configs(
     validate_configs(&filtered_tasks)?;
 
     let exec_env = ExecutionEnv::create(ldrs_env);
-    // One connection pool per Postgres destination URL, shared read-only across every task. Strip
-    // the role query param via `check_for_role` exactly as dest resolution does, so the pool key
-    // matches the resolved `conn_url` (reuse) and the URL is poolable on its own (role= is not a
-    // libpq connection param).
+    // One connection pool per Postgres destination URL, shared read-only across every task.
     let pg_urls: Vec<String> = ldrs_env
         .iter()
         .filter(|(k, _)| k.starts_with("LDRS_DEST"))
@@ -362,9 +358,24 @@ pub async fn execute_configs(
             starts_with_ignore_ascii_case(v, "postgres://")
                 || starts_with_ignore_ascii_case(v, "postgresql://")
         })
-        .map(|(_, v)| check_for_role(v).map(|(url, _)| url))
-        .collect::<Result<Vec<_>, _>>()?;
-    let pg_pools = build_pools(&pg_urls)?;
+        .map(|(_, v)| v.to_string())
+        .collect::<Vec<_>>();
+    // Sized to the most connections any one task holds at once; a smaller pool blocks forever.
+    let pool_size = filtered_tasks
+        .iter()
+        .map(|task| {
+            task.dests
+                .iter()
+                .map(|dest| match dest {
+                    LdrsDestination::Pg(pg) => usize::from(pg.get_connections().get()),
+                    _ => 0,
+                })
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let pg_pools = build_pools(&pg_urls, pool_size)?;
     let total_tasks = filtered_tasks.len();
     let mut outcomes: Vec<(String, Result<Option<u64>, RunError>)> = Vec::new();
     for (i, task) in filtered_tasks.into_iter().enumerate() {
@@ -725,10 +736,8 @@ fn resolve_dest(
                 ("load_table_name", &load_table_name),
             ]);
             let dest_value = get_dest_url(ldrs_env, &resolved_target, "PG")?;
-            let (pg_url, role) = check_for_role(dest_value.1.as_str())?;
-            // Both URL spellings rank above the env fallbacks: a role on the connection is more
-            // specific than one set for the whole run.
-            let role = role.or_else(|| role_from_url(&pg_url)).or(get_env_value(
+            let pg_url = dest_value.1.to_string();
+            let role = role_from_url(dest_value.1.as_str()).or(get_env_value(
                 ldrs_env,
                 &[
                     &format!("LDRS_PG_ROLE_{}", shouty(&resolved_target)),
@@ -737,15 +746,15 @@ fn resolve_dest(
             )
             .map(|(_, v)| v.to_string()));
             let PgPlan {
-                before,
+                prepare,
                 load_table: load_table_tmpl,
-                after,
+                publish,
             } = split_pg_plan(pg_dest.to_pg_commands())?;
-            let before = before
+            let prepare = prepare
                 .iter()
                 .map(|c| resolve_command(c, &pg_ctx, ldrs_env, &resolved_target))
                 .collect::<Result<Vec<_>, _>>()?;
-            let after = after
+            let publish = publish
                 .iter()
                 .map(|c| resolve_command(c, &pg_ctx, ldrs_env, &resolved_target))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -753,10 +762,11 @@ fn resolve_dest(
             Ok(DestSpec::Pg(PgDest {
                 conn_url: pg_url,
                 role,
-                before,
+                prepare,
                 load_table,
-                after,
+                publish,
                 target: resolved_target,
+                connections: pg_dest.get_connections(),
                 columns: pg_dest.get_columns(),
             }))
         }

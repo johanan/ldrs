@@ -5,6 +5,8 @@
 //! Not `derive(Debug/Clone)`: [`PqDest`] carries a [`FileNamer`] closure, so the enclosing types
 //! can't derive either. Add a hand-written `Debug` (skipping the closure) if a consumer needs one.
 
+use std::num::NonZeroU16;
+
 use ldrs_arrow::ColumnSpec;
 use ldrs_delta::MergeConfig;
 use ldrs_parquet::FileNamer;
@@ -56,11 +58,12 @@ impl DestSpec {
 pub struct PgDest {
     pub conn_url: String,
     pub role: Option<String>,
-    pub before: Vec<Command>,
+    pub prepare: Vec<Command>,
     pub load_table: String,
-    pub after: Vec<Command>,
+    pub publish: Vec<Command>,
     pub target: String,
     pub columns: Vec<ColumnSpec>,
+    pub connections: NonZeroU16,
 }
 
 /// A resolved Delta destination: the table URI and the operation.

@@ -3,29 +3,27 @@ use std::pin::Pin;
 use anyhow::Context;
 use arrow_array::RecordBatch;
 use deadpool_postgres::Object;
+use futures::future::{join_all, try_join_all};
 use ldrs_arrow::{ColumnSpec, TypedColumnAccessor};
 use tokio_postgres::Client;
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
 
 use crate::extracted_values::{ColumnConverter, ExtractedValue};
-use crate::map_colspec_to_pg_type;
 use crate::postgres_execution::{
-    execute_create_table, execute_create_temp_table, execute_merge, execute_prepared_stmt,
+    execute_create_table, execute_create_unlogged_table, execute_merge, execute_prepared_stmt,
     execute_sql,
 };
+use crate::{execute_insert_select, map_colspec_to_pg_type};
 
-/// Where record batches land in Postgres: a binary `COPY IN` over an owned, pooled
-/// connection.
+/// Binary `COPY IN` stream.
 pub struct PgCopySink {
-    conn: Object,
     writer: Pin<Box<BinaryCopyInWriter>>,
     final_cols: Vec<ColumnSpec>,
 }
 
 impl PgCopySink {
-    /// Take ownership of a connection and open the binary COPY on it.
     pub async fn open(
-        conn: Object,
+        conn: &Client,
         load_table: &str,
         final_cols: Vec<ColumnSpec>,
     ) -> Result<Self, anyhow::Error> {
@@ -40,11 +38,7 @@ impl PgCopySink {
             .with_context(|| "Could not create binary copy")?;
         let writer = Box::pin(BinaryCopyInWriter::new(sink, &pg_types));
 
-        Ok(PgCopySink {
-            conn,
-            writer,
-            final_cols,
-        })
+        Ok(PgCopySink { writer, final_cols })
     }
 
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), anyhow::Error> {
@@ -78,57 +72,51 @@ impl PgCopySink {
         Ok(())
     }
 
-    pub async fn finish(self) -> Result<Object, anyhow::Error> {
-        let PgCopySink {
-            conn, mut writer, ..
-        } = self;
+    pub async fn finish(self) -> Result<(), anyhow::Error> {
+        let PgCopySink { mut writer, .. } = self;
         writer
             .as_mut()
             .finish()
             .await
             .with_context(|| "Could not finish copy")?;
-        Ok(conn)
-    }
-
-    /// Abandon the COPY and hand the connection back.
-    pub fn cancel(self) -> Object {
-        // `writer` drops here, sending CopyFail; `conn` is moved out and returned.
-        self.conn
+        Ok(())
     }
 }
 
-/// A resolved pre-/post-load command: literal SQL and bound params. No templates, no lookup keys
+/// Resolved command: rendered SQL and bound params.
 #[derive(Debug, Clone)]
 pub enum Command {
     Sql(String),
     Prepared {
         stmt: String,
-        /// `(column name, value)` per bind, in `$1..$n` order. The value is the string from the
-        /// environment; the type is resolved at execution from the target columns by name.
+        /// `(column, value)` per bind, in `$n` order.
         params: Vec<(String, String)>,
     },
     CreateTable(String),
-    CreateTempTable(String),
+    CreateUnloggedTable(String),
     Merge {
         target: String,
         source: String,
         keys: Vec<String>,
     },
+    InsertSelect {
+        target: String,
+        source: String,
+    },
 }
 
-/// A fully-resolved Postgres load: the pre-load sequence, the COPY target, the post-load
-/// sequence, the final columns, and the destination identity.
+/// Resolved Postgres load.
 #[derive(Debug, Clone)]
 pub struct PgLoad {
     pub role: Option<String>,
-    pub before: Vec<Command>,
+    pub prepare: Vec<Command>,
     pub load_table: String,
-    pub after: Vec<Command>,
+    pub publish: Vec<Command>,
     pub cols: Vec<ColumnSpec>,
     pub target: String,
 }
 
-/// `BEGIN` a transaction and set the role for its scope.
+/// `BEGIN` and set the role.
 async fn start_txn(conn: &Client, role: Option<&str>) -> Result<(), anyhow::Error> {
     conn.batch_execute("BEGIN").await?;
     if let Some(role) = role {
@@ -143,8 +131,7 @@ async fn start_txn(conn: &Client, role: Option<&str>) -> Result<(), anyhow::Erro
     Ok(())
 }
 
-/// Execute a resolved command sequence in order, stopping at the first error. Reused for the
-/// pre-load and post-load sequences.
+/// Run commands in order, stopping at the first error.
 async fn run_commands(
     conn: &Client,
     commands: &[Command],
@@ -157,87 +144,174 @@ async fn run_commands(
                 execute_prepared_stmt(conn, stmt, params, cols).await?
             }
             Command::CreateTable(table) => execute_create_table(conn, table, cols).await?,
-            Command::CreateTempTable(table) => execute_create_temp_table(conn, table, cols).await?,
+            Command::CreateUnloggedTable(table) => {
+                execute_create_unlogged_table(conn, table, cols).await?
+            }
             Command::Merge {
                 target,
                 source,
                 keys,
             } => execute_merge(conn, source, target, keys, cols).await?,
+            Command::InsertSelect { target, source } => {
+                execute_insert_select(conn, source, target, cols).await?
+            }
         }
     }
     Ok(())
 }
 
-/// The full Postgres sink: a staged load in one transaction, composing [`PgCopySink`] with the
-/// pre-/post-load command sequences. Owns the pooled connection from `open` until
-/// `commit`/`rollback`.
+/// Run commands in their own transaction.
+async fn in_txn(
+    conn: &Client,
+    role: Option<&str>,
+    commands: &[Command],
+    cols: &[ColumnSpec],
+) -> Result<(), anyhow::Error> {
+    let ran = async {
+        start_txn(conn, role).await?;
+        run_commands(conn, commands, cols).await
+    }
+    .await;
+    match ran {
+        Ok(()) => {
+            conn.batch_execute("COMMIT").await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.batch_execute("ROLLBACK").await;
+            Err(e)
+        }
+    }
+}
+
+/// Drop the staging table; failures are logged.
+async fn drop_staging(conn: &Client, role: Option<&str>, load_table: &str) {
+    let drop = [Command::Sql(format!("DROP TABLE IF EXISTS {load_table}"))];
+    if let Err(e) = in_txn(conn, role, &drop, &[]).await {
+        tracing::warn!("could not drop staging table '{load_table}': {e:#}");
+    }
+}
+
+/// Postgres sink: prepare, load over N streams, publish, drop staging.
 pub struct PgSink {
-    copy: PgCopySink,
-    after: Vec<Command>,
+    conns: Vec<Object>,
+    copies: Vec<PgCopySink>,
+    role: Option<String>,
+    load_table: String,
+    publish: Vec<Command>,
     cols: Vec<ColumnSpec>,
     target: String,
 }
 
 impl PgSink {
-    /// Consume a checked-out connection: `BEGIN`, set the role, run the pre-load commands, and
-    /// open the binary COPY. On any setup failure, roll back and drop the connection.
-    pub async fn open(conn: Object, load: PgLoad) -> Result<Self, anyhow::Error> {
+    /// Run prepare, then open one COPY into staging per connection.
+    pub async fn open(conns: Vec<Object>, load: PgLoad) -> Result<Self, anyhow::Error> {
         let PgLoad {
             role,
-            before,
+            prepare,
             load_table,
-            after,
+            publish,
             cols,
             target,
         } = load;
-        let prepared = async {
-            start_txn(&conn, role.as_deref()).await?;
-            run_commands(&conn, &before, &cols).await?;
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-        if let Err(e) = prepared {
-            let _ = conn.batch_execute("ROLLBACK").await;
-            return Err(e);
-        }
+        anyhow::ensure!(!conns.is_empty(), "a Postgres load needs a connection");
+        in_txn(&conns[0], role.as_deref(), &prepare, &cols).await?;
 
-        let copy = PgCopySink::open(conn, &load_table, cols.clone()).await?;
+        let mut copies = Vec::with_capacity(conns.len());
+        for conn in &conns {
+            let opened = async {
+                start_txn(conn, role.as_deref()).await?;
+                PgCopySink::open(conn, &load_table, cols.clone()).await
+            }
+            .await;
+            match opened {
+                Ok(copy) => copies.push(copy),
+                Err(e) => {
+                    drop(copies);
+                    for conn in &conns {
+                        let _ = conn.batch_execute("ROLLBACK").await;
+                    }
+                    drop_staging(&conns[0], role.as_deref(), &load_table).await;
+                    return Err(e);
+                }
+            }
+        }
         Ok(PgSink {
-            copy,
-            after,
+            conns,
+            copies,
+            role,
+            load_table,
+            publish,
             cols,
             target,
         })
     }
 
-    /// The resolved destination identity (the landing `schema.table`).
+    /// The landing `schema.table`.
     pub fn target(&self) -> &str {
         &self.target
     }
 
+    /// Split the batch into one contiguous slice per stream.
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), anyhow::Error> {
-        self.copy.write_batch(batch).await
-    }
-
-    /// Finish the COPY, run the post-load commands, and `COMMIT`. A post-load failure rolls back.
-    pub async fn commit(self) -> Result<(), anyhow::Error> {
-        let PgSink {
-            copy, after, cols, ..
-        } = self;
-        let conn = copy.finish().await?;
-        let finalized = run_commands(&conn, &after, &cols).await;
-        if let Err(e) = finalized {
-            let _ = conn.batch_execute("ROLLBACK").await;
-            return Err(e);
-        }
-        conn.batch_execute("COMMIT").await?;
+        let rows = batch.num_rows();
+        let per = rows.div_ceil(self.copies.len());
+        let writes = self.copies.iter_mut().enumerate().map(|(i, copy)| {
+            let offset = (i * per).min(rows);
+            let slice = batch.slice(offset, per.min(rows - offset));
+            async move { copy.write_batch(&slice).await }
+        });
+        try_join_all(writes).await?;
         Ok(())
     }
 
-    /// Abandon the COPY and roll back the transaction.
+    /// Finish every stream, publish if all committed, drop staging.
+    pub async fn commit(self) -> Result<(), anyhow::Error> {
+        let PgSink {
+            conns,
+            copies,
+            role,
+            load_table,
+            publish,
+            cols,
+            ..
+        } = self;
+        let finished = join_all(conns.iter().zip(copies).map(|(conn, copy)| async move {
+            let loaded = async {
+                copy.finish().await?;
+                conn.batch_execute("COMMIT").await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if loaded.is_err() {
+                let _ = conn.batch_execute("ROLLBACK").await;
+            }
+            loaded
+        }))
+        .await;
+        let published = match finished.into_iter().collect::<Result<(), _>>() {
+            Ok(()) => in_txn(&conns[0], role.as_deref(), &publish, &cols).await,
+            Err(e) => Err(e),
+        };
+        drop_staging(&conns[0], role.as_deref(), &load_table).await;
+        published
+    }
+
+    /// Cancel every stream and drop staging.
     pub async fn rollback(self) {
-        let conn = self.copy.cancel();
-        let _ = conn.batch_execute("ROLLBACK").await;
+        let PgSink {
+            conns,
+            copies,
+            role,
+            load_table,
+            ..
+        } = self;
+        // CopyFail before ROLLBACK
+        drop(copies);
+        for conn in &conns {
+            let _ = conn.batch_execute("ROLLBACK").await;
+        }
+        drop_staging(&conns[0], role.as_deref(), &load_table).await;
     }
 }
 
@@ -247,7 +321,7 @@ mod tests {
 
     #[test]
     fn pg_copy_sink_is_send() {
-        // Spawnable (Send + 'static) is load-bearing for the future parallel-COPY
+        // Spawnable for parallel COPY
         fn assert_send<T: Send + 'static>() {}
         assert_send::<PgCopySink>();
     }
