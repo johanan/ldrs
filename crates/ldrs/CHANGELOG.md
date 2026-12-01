@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.27.0] - 2026-12-01
+
+### Features
+
+- *(postgres)* Parallel copy streams
+
+Postgres can now break the record batch into pieces and stream each into
+the destination. While no separate threads it should allow the network
+to stay constantly busy.
+
+This required removing the temp table and writing to an unlogged table
+that ldrs then inserts or merges into the final table. Drop replace
+stays the same.
+
+Also removed the deprecated role param in the url. This was not
+supported by Postgres. The correct way is with the options= -c role=
+
+
 ## [0.26.0] - 2026-11-24
 
 ### Features
