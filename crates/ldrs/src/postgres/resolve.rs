@@ -84,7 +84,9 @@ pub fn resolve_command(
     Ok(match cmd {
         PgDestCommand::Sql(sql) => Command::Sql(ctx.render_template(sql)?),
         PgDestCommand::CreateTable(t) => Command::CreateTable(ctx.render_template(t)?),
-        PgDestCommand::CreateTempTable(t) => Command::CreateTempTable(ctx.render_template(t)?),
+        PgDestCommand::CreateUnloggedTable(t) => {
+            Command::CreateUnloggedTable(ctx.render_template(t)?)
+        }
         PgDestCommand::Merge(m) => Command::Merge {
             target: ctx.render_template(&m.target)?,
             source: ctx.render_template(&m.source)?,
@@ -93,6 +95,10 @@ pub fn resolve_command(
         PgDestCommand::Prepared(p) => Command::Prepared {
             stmt: ctx.render_template(&p.stmt)?,
             params: resolve_params(&p.keys, ldrs_env, target)?,
+        },
+        PgDestCommand::InsertSelect(i) => Command::InsertSelect {
+            target: ctx.render_template(&i.target)?,
+            source: ctx.render_template(&i.source)?,
         },
         PgDestCommand::Load(_) => {
             unreachable!("split_pg_plan extracts the Load; it never reaches command resolution")

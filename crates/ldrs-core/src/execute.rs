@@ -173,14 +173,18 @@ async fn build_sink(
             let target_and_cols = (target_cols.clone(), pg.target.clone());
             let load = PgLoad {
                 role: pg.role,
-                before: pg.before,
+                prepare: pg.prepare,
                 load_table: pg.load_table,
-                after: pg.after,
+                publish: pg.publish,
                 cols: target_cols,
                 target: pg.target,
             };
-            let conn = pool_for(pg_pools, &pg.conn_url)?.get().await?;
-            let sink = PgSink::open(conn, load).await?;
+            let pool = pool_for(pg_pools, &pg.conn_url, pg.connections.get().into())?;
+            let mut conns = Vec::with_capacity(pg.connections.get().into());
+            for _ in 0..pg.connections.get() {
+                conns.push(pool.get().await?);
+            }
+            let sink = PgSink::open(conns, load).await?;
             Ok(Sink::Pg(sink, target_and_cols))
         }
         DestSpec::Pq(pq) => {
@@ -341,21 +345,28 @@ async fn reap_source(
 /// Build one lazy pool per distinct connection URL. `build_pg_pool` opens no connections, so a URL
 /// no task ends up using costs only a few structs; connections materialize at first checkout and
 /// stay warm across tasks. Duplicate URLs collapse to one pool.
-pub fn build_pools(urls: &[String]) -> Result<HashMap<String, Pool>, anyhow::Error> {
+pub fn build_pools(
+    urls: &[String],
+    max_size: usize,
+) -> Result<HashMap<String, Pool>, anyhow::Error> {
     let mut pools = HashMap::new();
     for url in urls {
         if !pools.contains_key(url) {
-            pools.insert(url.clone(), build_pg_pool(url)?);
+            pools.insert(url.clone(), build_pg_pool(url, max_size)?);
         }
     }
     Ok(pools)
 }
 
 /// Return the pool for `url`. A hit clones the shared, warm pool; a miss builds a task-local pool
-fn pool_for(pools: &HashMap<String, Pool>, url: &str) -> Result<Pool, anyhow::Error> {
+fn pool_for(
+    pools: &HashMap<String, Pool>,
+    url: &str,
+    max_size: usize,
+) -> Result<Pool, anyhow::Error> {
     match pools.get(url) {
         Some(pool) => Ok(pool.clone()),
-        None => build_pg_pool(url),
+        None => build_pg_pool(url, max_size),
     }
 }
 
@@ -508,22 +519,25 @@ mod tests {
 
     #[test]
     fn build_pools_dedups_by_url() {
-        let pools = build_pools(&[
-            "postgresql://localhost/db1".to_string(),
-            "postgresql://localhost/db1".to_string(),
-            "postgresql://localhost/db2".to_string(),
-        ])
+        let pools = build_pools(
+            &[
+                "postgresql://localhost/db1".to_string(),
+                "postgresql://localhost/db1".to_string(),
+                "postgresql://localhost/db2".to_string(),
+            ],
+            1,
+        )
         .unwrap();
         assert_eq!(pools.len(), 2, "duplicate URLs collapse to one pool");
     }
 
     #[test]
     fn pool_for_falls_back_on_miss_without_mutating() {
-        let pools = build_pools(&["postgresql://localhost/db1".to_string()]).unwrap();
+        let pools = build_pools(&["postgresql://localhost/db1".to_string()], 1).unwrap();
         // hit: served from the shared map
-        pool_for(&pools, "postgresql://localhost/db1").unwrap();
+        pool_for(&pools, "postgresql://localhost/db1", 1).unwrap();
         // miss: a task-local pool is built; the shared map is untouched
-        pool_for(&pools, "postgresql://localhost/db2").unwrap();
+        pool_for(&pools, "postgresql://localhost/db2", 1).unwrap();
         assert_eq!(pools.len(), 1, "a miss does not mutate the shared map");
     }
 }

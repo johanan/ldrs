@@ -1,13 +1,66 @@
+use ldrs::error::RunError;
 use ldrs::ldrs_config::{execute_configs, infer_env_type, parse_tables};
 use ldrs::results::Results;
 use ldrs_postgres::create_connection;
 use ldrs_test_fixtures::data_url;
+use tokio_postgres::Client;
+
+const PG_URL: &str = "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable";
+
+/// Run a config against the test file source and Postgres.
+async fn run(config: &str) -> Result<(), RunError> {
+    let ldrs_env = vec![
+        ("LDRS_SRC".to_string(), data_url()),
+        ("LDRS_DEST".to_string(), PG_URL.to_string()),
+    ];
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ex = execute_configs(
+        parse_tables(
+            &serde_yaml::from_str(config).unwrap(),
+            infer_env_type("LDRS_SRC", &ldrs_env),
+        )
+        .unwrap(),
+        None,
+        &ldrs_env,
+        rt.handle(),
+        &Results::default(),
+    )
+    .await;
+    tokio::runtime::Handle::current().spawn_blocking(move || drop(rt));
+    ex
+}
+
+async fn assert_no_staging(client: &Client, schema: &str, table: &str) {
+    let staged: i64 = client
+        .query_one(
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_schema = $1 AND table_name ~ ('^' || $2 || '_[0-9a-f]{32}$')",
+            &[&schema, &table],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(staged, 0, "staging table left behind in '{schema}'");
+}
+
+async fn count_rows(client: &Client, table: &str) -> i64 {
+    client
+        .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+        .await
+        .unwrap()
+        .get(0)
+}
 
 const TEST_CASES: &[&str] = &[
     "
 src: file
 destinations:
   - dest: pg.drop_replace
+    connections: 1
     post_sql: create unique index if not exists unique_id_idx on {{ name }} (unique_id);
 
 tables:
@@ -21,6 +74,7 @@ src_defaults:
   filename: public.users/public.{{ table_of name }}.snappy.parquet
 destinations:
   - dest: pg.drop_replace
+    connections: 1
     post_sql: create unique index if not exists unique_id_idx on {{ name }} (unique_id);
 
 tables:
@@ -33,6 +87,7 @@ tables:
     filename: public.users/public.users.snappy.parquet
     destinations:
       - dest: pg.drop_replace
+        connections: 1
         post_sql: create unique index if not exists unique_id_idx on {{ name }} (unique_id);
 ",
     // now test truncate insert
@@ -42,6 +97,7 @@ tables:
     filename: public.users/public.users.snappy.parquet
     destinations:
       - dest: pg.truncate_insert
+        connections: 1
         post_sql: create unique index if not exists unique_id_idx on {{ name }} (unique_id);
 ",
     // delete_insert against a table-scoped param
@@ -51,6 +107,7 @@ tables:
     filename: public.users/public.users.snappy.parquet
     destinations:
       - dest: pg.delete_insert
+        connections: 1
         delete_keys: [created]
 ",
     // test the general LDRS_PARAM_<COL> fallback: `name` has no table-scoped var set,
@@ -61,6 +118,7 @@ tables:
     filename: public.users/public.users.snappy.parquet
     destinations:
       - dest: pg.delete_insert
+        connections: 1
         delete_keys: [name]
 ",
     "
@@ -69,6 +127,7 @@ tables:
     filename: public.users/public.users.snappy.parquet
     destinations:
       - dest: pg.merge
+        connections: 1
         merge_keys: [unique_id]
 ",
 ];
@@ -76,9 +135,14 @@ tables:
 #[tokio::test]
 #[test_log::test]
 async fn test_postgres_file_drop() {
+    for connections in [1, 3] {
+        file_drop(connections).await;
+    }
+}
+
+async fn file_drop(connections: u16) {
     let file_url = data_url();
-    let pg_role_url =
-        "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable&role=test_role";
+    let pg_role_url = "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable&options= -c role=test_role";
     let ldrs_env = vec![
         ("LDRS_SRC".to_string(), file_url.to_string()),
         ("LDRS_DEST".to_string(), pg_role_url.to_string()),
@@ -97,6 +161,7 @@ async fn test_postgres_file_drop() {
 
     let pg_url = "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable";
     for config in TEST_CASES {
+        let config = config.replace("connections: 1", &format!("connections: {connections}"));
         let client = create_connection(pg_url).await.unwrap();
         let _ = client
             .batch_execute("DROP SCHEMA IF EXISTS public_test CASCADE")
@@ -130,6 +195,7 @@ async fn test_postgres_file_drop() {
         let owner_row = client.query_one(owner_query, &[]).await.unwrap();
         let owner: String = owner_row.get(0);
         assert_eq!(owner, "test_role", "Table should be owned by test_role");
+        assert_no_staging(&client, "public_test", "users").await;
     }
     tokio::runtime::Handle::current().spawn_blocking(move || drop(rt));
 }
@@ -180,6 +246,12 @@ tables:
 #[tokio::test]
 #[test_log::test]
 async fn test_postgres_all_parquets() {
+    for connections in [1, 3] {
+        all_parquets(connections).await;
+    }
+}
+
+async fn all_parquets(connections: u16) {
     let file_url = data_url();
     let pg_url = "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable";
     let ldrs_env = vec![
@@ -191,12 +263,14 @@ async fn test_postgres_all_parquets() {
 src: file
 destinations:
   - dest: pg.drop_replace
+    connections: 1
 
 tables:
   - name: public_test_all.users
     filename: public.users/public.users.snappy.parquet
     destinations:
       - dest: pg.drop_replace
+        connections: 1
         target: public_test_all.renamed
   - name: public_test_all.strings
     filename: public.string_values/public.strings.snappy.parquet
@@ -218,7 +292,10 @@ tables:
 
     let ex = execute_configs(
         parse_tables(
-            &serde_yaml::from_str(&config).unwrap(),
+            &serde_yaml::from_str(
+                &config.replace("connections: 1", &format!("connections: {connections}")),
+            )
+            .unwrap(),
             infer_env_type("LDRS_SRC", &ldrs_env),
         )
         .unwrap(),
@@ -449,6 +526,7 @@ tables:
         .unwrap()
         .get(0);
     assert!(!exists, "table must not exist after rollback");
+    assert_no_staging(&client, "public_test_fail", "users").await;
 
     tokio::runtime::Handle::current().spawn_blocking(move || drop(rt));
 }
@@ -522,7 +600,7 @@ tables:
 async fn a_connection_level_role_survives_pool_recycling() {
     let url = "postgres://postgres:postgres@localhost:5432/postgres\
                ?sslmode=disable&options=-c%20role%3Dtest_role";
-    let pool = ldrs_postgres::build_pg_pool(url).unwrap();
+    let pool = ldrs_postgres::build_pg_pool(url, 1).unwrap();
     let role_now = |client: deadpool_postgres::Object| async move {
         let row = client
             .query_one("SELECT current_role::text", &[])
@@ -977,5 +1055,155 @@ tables:
 
     let _ = client
         .batch_execute("DROP SCHEMA IF EXISTS public_test_seconds CASCADE")
+        .await;
+}
+
+/// A failed publish rolls back the TRUNCATE and keeps the target's rows.
+#[tokio::test]
+async fn a_failed_publish_keeps_the_target() {
+    let client = create_connection(PG_URL).await.unwrap();
+    let _ = client
+        .batch_execute("DROP SCHEMA IF EXISTS public_test_publish CASCADE")
+        .await;
+    let config = |post_sql: &str| {
+        format!(
+            "
+tables:
+  - name: public_test_publish.users
+    filename: public.users/public.users.snappy.parquet
+    destinations:
+      - dest: pg.truncate_insert
+        post_sql: {post_sql}
+"
+        )
+    };
+
+    run(&config("select 1;")).await.unwrap();
+    let ex = run(&config("this is not valid sql;")).await;
+    assert!(ex.is_err(), "load should fail on the invalid post_sql");
+
+    assert_eq!(count_rows(&client, "public_test_publish.users").await, 2);
+    assert_no_staging(&client, "public_test_publish", "users").await;
+    let _ = client
+        .batch_execute("DROP SCHEMA IF EXISTS public_test_publish CASCADE")
+        .await;
+}
+
+/// A row Postgres rejects during the COPY fails the load and drops staging.
+#[tokio::test]
+async fn a_rejected_row_drops_staging() {
+    for connections in [1, 3] {
+        rejected_row(connections).await;
+    }
+}
+
+async fn rejected_row(connections: u16) {
+    let client = create_connection(PG_URL).await.unwrap();
+    let _ = client
+        .batch_execute("DROP SCHEMA IF EXISTS public_test_rejected CASCADE")
+        .await;
+    let config = |columns: &str| {
+        format!(
+            "
+tables:
+  - name: public_test_rejected.users
+    filename: public.users/public.users.snappy.parquet
+    columns: [{columns}]
+    destinations:
+      - dest: pg.truncate_insert
+        connections: {connections}
+"
+        )
+    };
+
+    run(&config("")).await.unwrap();
+    let ex = run(&config("{ name: name, type: varchar, length: 1 }")).await;
+    assert!(
+        ex.is_err(),
+        "a value too long for varchar(1) must fail the load"
+    );
+
+    assert_eq!(count_rows(&client, "public_test_rejected.users").await, 2);
+    assert_no_staging(&client, "public_test_rejected", "users").await;
+    let _ = client
+        .batch_execute("DROP SCHEMA IF EXISTS public_test_rejected CASCADE")
+        .await;
+}
+
+/// A failed pre_sql rolls back the prepare step, so nothing is created.
+#[tokio::test]
+async fn a_failed_pre_sql_creates_nothing() {
+    let client = create_connection(PG_URL).await.unwrap();
+    let _ = client
+        .batch_execute("DROP SCHEMA IF EXISTS public_test_pre_sql CASCADE")
+        .await;
+    let config = "
+tables:
+  - name: public_test_pre_sql.users
+    filename: public.users/public.users.snappy.parquet
+    destinations:
+      - dest: pg.merge
+        merge_keys: [unique_id]
+        pre_sql: this is not valid sql;
+";
+
+    let ex = run(config).await;
+    assert!(ex.is_err(), "load should fail on the invalid pre_sql");
+
+    let schema: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.schemata \
+             WHERE schema_name = 'public_test_pre_sql')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!schema, "schema must not exist after a failed prepare");
+}
+
+/// One stream commits its slice while another is rejected; staging still goes and the target
+/// keeps its rows.
+#[tokio::test]
+async fn a_partial_commit_drops_staging() {
+    let client = create_connection(PG_URL).await.unwrap();
+    let _ = client
+        .batch_execute("DROP SCHEMA IF EXISTS public_test_partial CASCADE")
+        .await;
+    let config = |second: &str| {
+        format!(
+            "
+src: duckdb.query
+tables:
+  - name: public_test_partial.codes
+    columns:
+      - {{ name: code, type: varchar, length: 1 }}
+    sql: SELECT * FROM (VALUES ('c'), ('{second}')) AS t(code)
+    destinations:
+      - dest: pg.truncate_insert
+        connections: 2
+"
+        )
+    };
+
+    run(&config("d")).await.unwrap();
+    // two rows over two streams: the first commits 'c', the second rejects the long value
+    let ex = run(&config("too long")).await;
+    assert!(ex.is_err(), "the rejected stream must fail the load");
+
+    let codes: Vec<String> = client
+        .query(
+            "SELECT code FROM public_test_partial.codes ORDER BY code",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(codes, ["c", "d"], "the target keeps its rows");
+    assert_no_staging(&client, "public_test_partial", "codes").await;
+    let _ = client
+        .batch_execute("DROP SCHEMA IF EXISTS public_test_partial CASCADE")
         .await;
 }

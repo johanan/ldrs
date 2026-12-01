@@ -1,3 +1,5 @@
+use std::num::NonZeroU16;
+
 use ldrs_arrow::ColumnSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -9,10 +11,8 @@ pub struct PgCommon {
     pub target: Option<String>,
     pub pre_sql: Option<String>,
     pub post_sql: Option<String>,
-    #[schemars(
-        description = "Deprecated: set the role on the connection URL with `options=-c role=<name>`."
-    )]
-    pub role: Option<String>,
+    #[schemars(description = "Parallel COPY streams into the load table. Defaults to 1.")]
+    pub connections: Option<NonZeroU16>,
     #[serde(default)]
     #[schemars(schema_with = "crate::cli_schema::columns_schema")]
     pub columns: Vec<ColumnSpec>,
@@ -25,10 +25,8 @@ pub struct PgDeleteInsert {
     pub target: Option<String>,
     pub pre_sql: Option<String>,
     pub post_sql: Option<String>,
-    #[schemars(
-        description = "Deprecated: set the role on the connection URL with `options=-c role=<name>`."
-    )]
-    pub role: Option<String>,
+    #[schemars(description = "Parallel COPY streams into the load table. Defaults to 1.")]
+    pub connections: Option<NonZeroU16>,
     #[serde(default)]
     #[schemars(schema_with = "crate::cli_schema::columns_schema")]
     pub columns: Vec<ColumnSpec>,
@@ -42,10 +40,8 @@ pub struct PgMerge {
     pub target: Option<String>,
     pub pre_sql: Option<String>,
     pub post_sql: Option<String>,
-    #[schemars(
-        description = "Deprecated: set the role on the connection URL with `options=-c role=<name>`."
-    )]
-    pub role: Option<String>,
+    #[schemars(description = "Parallel COPY streams into the load table. Defaults to 1.")]
+    pub connections: Option<NonZeroU16>,
     #[serde(default)]
     #[schemars(schema_with = "crate::cli_schema::columns_schema")]
     pub columns: Vec<ColumnSpec>,
@@ -68,13 +64,20 @@ pub struct PgMergeConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgInsertSelect {
+    pub target: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgDestCommand {
     CreateTable(String),
-    CreateTempTable(String),
+    CreateUnloggedTable(String),
     Merge(PgMergeConfig),
     Load(String),
     Prepared(PgPreparedStmt),
     Sql(String),
+    InsertSelect(PgInsertSelect),
 }
 
 pub fn validate_execution_plan(commands: &[PgDestCommand]) -> Result<(), anyhow::Error> {
@@ -93,9 +96,9 @@ pub fn validate_execution_plan(commands: &[PgDestCommand]) -> Result<(), anyhow:
 }
 
 pub struct PgPlan {
-    pub before: Vec<PgDestCommand>,
+    pub prepare: Vec<PgDestCommand>,
     pub load_table: String,
-    pub after: Vec<PgDestCommand>,
+    pub publish: Vec<PgDestCommand>,
 }
 
 /// Split a command list around its single `Load`. Validates first, so the `Load` is
@@ -106,15 +109,15 @@ pub fn split_pg_plan(mut commands: Vec<PgDestCommand>) -> Result<PgPlan, anyhow:
         .iter()
         .position(|c| matches!(c, PgDestCommand::Load(_)))
         .expect("validate_execution_plan ensures exactly one Load");
-    let after = commands.split_off(load_pos + 1);
+    let publish = commands.split_off(load_pos + 1);
     let load_table = match commands.pop() {
         Some(PgDestCommand::Load(table)) => table,
         _ => unreachable!("position matched a Load command"),
     };
     Ok(PgPlan {
-        before: commands,
+        prepare: commands,
         load_table,
-        after,
+        publish,
     })
 }
 
@@ -154,6 +157,16 @@ impl PgDestination {
         }
     }
 
+    pub fn get_connections(&self) -> NonZeroU16 {
+        match self {
+            PgDestination::DropReplace(common) => common.connections,
+            PgDestination::TruncateInsert(common) => common.connections,
+            PgDestination::Merge(merge) => merge.connections,
+            PgDestination::DeleteInsert(delete_insert) => delete_insert.connections,
+        }
+        .unwrap_or(NonZeroU16::MIN)
+    }
+
     pub fn get_columns(self) -> Vec<ColumnSpec> {
         match self {
             PgDestination::DropReplace(common) => common.columns,
@@ -166,21 +179,6 @@ impl PgDestination {
 
 impl PgDestination {
     pub fn to_pg_commands(&self) -> Vec<PgDestCommand> {
-        let role = match self {
-            PgDestination::DropReplace(common) => common.role.as_ref(),
-            PgDestination::TruncateInsert(common) => common.role.as_ref(),
-            PgDestination::Merge(merge) => merge.role.as_ref(),
-            PgDestination::DeleteInsert(delete_insert) => delete_insert.role.as_ref(),
-        }
-        // DEPRECATED: a future release removes `role:`; the URL's `options=-c role=` replaces it.
-        .map(|role| {
-            tracing::warn!(
-                "'role' is deprecated and will be removed in a future release; set it on the \
-                 connection URL instead: 'options=-c role={role}'"
-            );
-            PgDestCommand::Sql(format!("SET ROLE {}", role))
-        });
-
         let pre_sql = match self {
             PgDestination::DropReplace(common) => common.pre_sql.as_ref(),
             PgDestination::TruncateInsert(common) => common.pre_sql.as_ref(),
@@ -197,12 +195,13 @@ impl PgDestination {
         }
         .map(|sql| PgDestCommand::Sql(sql.clone()));
 
-        let start = role.into_iter().chain(pre_sql.into_iter());
+        let start = pre_sql.into_iter().chain([PgDestCommand::Sql(
+            "CREATE SCHEMA IF NOT EXISTS {{ schema }};".to_string(),
+        )]);
 
         match self {
             PgDestination::DropReplace(_) => start
                 .chain([
-                    PgDestCommand::Sql("CREATE SCHEMA IF NOT EXISTS {{ schema }};".to_string()),
                     PgDestCommand::CreateTable("{{ load_table }}".to_string()),
                     PgDestCommand::Load("{{ load_table }}".to_string()),
                     PgDestCommand::Sql(
@@ -216,10 +215,14 @@ impl PgDestination {
                 .collect::<Vec<PgDestCommand>>(),
             PgDestination::TruncateInsert(_) => start
                 .chain([
-                    PgDestCommand::Sql("CREATE SCHEMA IF NOT EXISTS {{ schema }};".to_string()),
                     PgDestCommand::CreateTable("{{ target }}".to_string()),
+                    PgDestCommand::CreateUnloggedTable("{{ load_table }}".to_string()),
+                    PgDestCommand::Load("{{ load_table }}".to_string()),
                     PgDestCommand::Sql("TRUNCATE TABLE {{ target }};".to_string()),
-                    PgDestCommand::Load("{{ target }}".to_string()),
+                    PgDestCommand::InsertSelect(PgInsertSelect {
+                        target: "{{ target }}".to_string(),
+                        source: "{{ load_table }}".to_string(),
+                    }),
                 ])
                 .chain(post_sql.into_iter())
                 .collect::<Vec<PgDestCommand>>(),
@@ -236,26 +239,29 @@ impl PgDestination {
 
                 start
                     .chain([
-                        PgDestCommand::Sql("CREATE SCHEMA IF NOT EXISTS {{ schema }};".to_string()),
                         PgDestCommand::CreateTable("{{ target }}".to_string()),
+                        PgDestCommand::CreateUnloggedTable("{{ load_table }}".to_string()),
+                        PgDestCommand::Load("{{ load_table }}".to_string()),
                         PgDestCommand::Prepared(PgPreparedStmt {
                             stmt: del_stmt,
                             keys: del.delete_keys.clone(),
                         }),
-                        PgDestCommand::Load("{{ target }}".to_string()),
+                        PgDestCommand::InsertSelect(PgInsertSelect {
+                            target: "{{ target }}".to_string(),
+                            source: "{{ load_table }}".to_string(),
+                        }),
                     ])
                     .chain(post_sql.into_iter())
                     .collect::<Vec<PgDestCommand>>()
             }
             PgDestination::Merge(merge) => start
                 .chain([
-                    PgDestCommand::Sql("CREATE SCHEMA IF NOT EXISTS {{ schema }};".to_string()),
                     PgDestCommand::CreateTable("{{ target }}".to_string()),
-                    PgDestCommand::CreateTempTable("{{ load_table_name }}".to_string()),
-                    PgDestCommand::Load("{{ load_table_name }}".to_string()),
+                    PgDestCommand::CreateUnloggedTable("{{ load_table }}".to_string()),
+                    PgDestCommand::Load("{{ load_table }}".to_string()),
                     PgDestCommand::Merge(PgMergeConfig {
                         target: "{{ target }}".to_string(),
-                        source: "{{ load_table_name }}".to_string(),
+                        source: "{{ load_table }}".to_string(),
                         keys: merge.merge_keys.clone(),
                     }),
                 ])
@@ -276,7 +282,6 @@ dest: pg.drop_replace
 name: my_table
 pre_sql: CREATE TABLE IF NOT EXISTS my_table (id SERIAL PRIMARY KEY);
 post_sql: DROP TABLE IF EXISTS my_table;
-role: my_role
 columns: []
 "#;
 
@@ -288,7 +293,7 @@ columns: []
                 "CREATE TABLE IF NOT EXISTS my_table (id SERIAL PRIMARY KEY);".to_string(),
             ),
             post_sql: Some("DROP TABLE IF EXISTS my_table;".to_string()),
-            role: Some("my_role".to_string()),
+            connections: None,
             columns: vec![],
         });
 
@@ -301,7 +306,6 @@ columns: []
 dest: pg.truncate_insert
 name: my_table
 pre_sql: CREATE TABLE IF NOT EXISTS my_table (id SERIAL PRIMARY KEY);
-role: my_role
 columns: []
 "#;
 
@@ -313,7 +317,7 @@ columns: []
                 "CREATE TABLE IF NOT EXISTS my_table (id SERIAL PRIMARY KEY);".to_string(),
             ),
             post_sql: None,
-            role: Some("my_role".to_string()),
+            connections: None,
             columns: vec![],
         });
 
@@ -327,7 +331,6 @@ dest: pg.delete_insert
 name: my_table
 pre_sql: CREATE TABLE IF NOT EXISTS my_table (id SERIAL PRIMARY KEY);
 post_sql: DROP TABLE IF EXISTS my_table;
-role: my_role
 columns: []
 delete_keys: [id]
 "#;
@@ -340,7 +343,7 @@ delete_keys: [id]
                 "CREATE TABLE IF NOT EXISTS my_table (id SERIAL PRIMARY KEY);".to_string(),
             ),
             post_sql: Some("DROP TABLE IF EXISTS my_table;".to_string()),
-            role: Some("my_role".to_string()),
+            connections: None,
             columns: vec![],
             delete_keys: vec!["id".to_string()],
         });
@@ -353,7 +356,6 @@ delete_keys: [id]
         let yaml = r#"
 dest: pg.merge
 name: my_table
-role: my_role
 columns: []
 merge_keys: [id]
 "#;
@@ -364,7 +366,7 @@ merge_keys: [id]
             target: None,
             pre_sql: None,
             post_sql: None,
-            role: Some("my_role".to_string()),
+            connections: None,
             columns: vec![],
             merge_keys: vec!["id".to_string()],
         });
@@ -388,7 +390,7 @@ name: my_table
                 target: None,
                 pre_sql: None,
                 post_sql: None,
-                role: None,
+                connections: None,
                 columns: vec![],
             })
         );
@@ -405,5 +407,17 @@ merge_keys: [id]
         )
         .unwrap();
         assert!(matches!(parsed, PgDestination::DropReplace(_)));
+    }
+
+    #[test]
+    fn connections_default_to_one_and_reject_zero() {
+        let parse = |extra: &str| {
+            serde_yaml::from_str::<PgDestination>(&format!(
+                "dest: pg.drop_replace\nname: s.t\n{extra}"
+            ))
+        };
+        assert_eq!(parse("").unwrap().get_connections().get(), 1);
+        assert_eq!(parse("connections: 3").unwrap().get_connections().get(), 3);
+        assert!(parse("connections: 0").is_err());
     }
 }
