@@ -19,7 +19,7 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-clap = { version = "4.6.1", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 deadpool-postgres.workspace = true
 dotenvy = "0.15.7"
 futures.workspace = true
@@ -31,7 +31,6 @@ ldrs-postgres = { path = "../ldrs-postgres" }
 ldrs-storage = { path = "../ldrs-storage" }
 mlua = { version = "0.11.6", features = ["lua54", "vendored", "serialize"] }
 object_store.workspace = true
-parking_lot = "0.12.5"
 parquet.workspace = true
 postgres-native-tls.workspace = true
 schemars.workspace = true
@@ -41,19 +40,18 @@ serde_yaml.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-postgres.workspace = true
-tokio-stream = "0.1.18"
+tokio-stream = "0.1.19"
 tracing.workspace = true
 strum = { version = "0.28", features = ["derive"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 url.workspace = true
 uuid.workspace = true
 nom = { version = "8.0.0" }
-handlebars = { version = "6.4.0" }
+handlebars = { version = "6.4.4" }
 heck = "0.5"
-which = "8.0.2"
+which = "8.0.7"
 
 [dev-dependencies]
 ldrs-test-fixtures = { path = "../ldrs-test-fixtures" }
 delta_kernel.workspace = true
-rstest.workspace = true
 test-log.workspace = true
