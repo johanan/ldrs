@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-07
+
+### Dependencies
+
+- *(deps)* Upgrade and remove deps
+
+parking_lot and rstest removed.
+
+
+### Features
+
+- *(cli)* SIGINT and SIGTERM
+
+Properly handle these signals. Tries to cleanly exit the current open
+stream and task. Unless a second signal is sent, then immediately exits.
+Which could lead to artifacts being left over.
+
+
 ## [0.2.0] - 2026-11-24
 
 ### Features

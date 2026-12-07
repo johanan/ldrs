@@ -63,7 +63,10 @@ pub async fn execute_prepared_stmt(
         .iter()
         .map(param_tosql)
         .collect::<Result<Vec<_>, anyhow::Error>>()?;
-    let param_refs = param_values.iter().map(|v| v.as_ref()).collect::<Vec<_>>();
+    let param_refs = param_values
+        .iter()
+        .map(|v| v.as_ref() as &(dyn ToSql + Sync))
+        .collect::<Vec<_>>();
     client
         .execute(sql, &param_refs)
         .await
@@ -167,40 +170,40 @@ pub async fn execute_merge(
 
 fn param_tosql<'a>(
     param: &'a (&'a String, Option<&ColumnType>),
-) -> Result<Box<dyn ToSql + Sync + 'a>, anyhow::Error> {
+) -> Result<Box<dyn ToSql + Sync + Send + 'a>, anyhow::Error> {
     match param {
         (value, Some(ct)) => match ct {
             ColumnType::SmallInt => value
                 .parse::<i16>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse SmallInt: {}", e)),
             ColumnType::BigInt => value
                 .parse::<i64>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse BigInt: {}", e)),
             ColumnType::Integer => value
                 .parse::<i32>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse Int: {}", e)),
             ColumnType::Double => value
                 .parse::<f64>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse Float: {}", e)),
             ColumnType::Boolean => value
                 .parse::<bool>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse Boolean: {}", e)),
             ColumnType::TimestampTz(_) => value
                 .parse::<chrono::DateTime<chrono::Utc>>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse TimestampTz: {}", e)),
             ColumnType::Timestamp(_) => value
                 .parse::<chrono::NaiveDateTime>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse Timestamp: {}", e)),
             ColumnType::Uuid => value
                 .parse::<uuid::Uuid>()
-                .map(|v| Box::new(v) as Box<dyn ToSql + Sync>)
+                .map(|v| Box::new(v) as Box<dyn ToSql + Sync + Send>)
                 .map_err(|e| anyhow::anyhow!("Failed to parse Uuid: {}", e)),
             _ => Ok(Box::new(PgText(value))),
         },

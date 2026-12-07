@@ -7,6 +7,7 @@
 
 use std::num::NonZeroU16;
 
+use arrow::ffi_stream::RecordBatchStreamReader;
 use ldrs_arrow::ColumnSpec;
 use ldrs_delta::MergeConfig;
 use ldrs_parquet::FileNamer;
@@ -29,6 +30,8 @@ pub enum SourceSpec {
     File { url: String },
     /// External process emitting an Arrow IPC stream on stdout (ldrs-sf today, duckdb later).
     Spawned(Spawned),
+    /// An Arrow C stream from an in-process producer. Requires a multi-thread runtime.
+    ArrowStream(RecordBatchStreamReader),
 }
 
 /// A resolved destination. `columns` is the declared column set; the schema-derived target columns

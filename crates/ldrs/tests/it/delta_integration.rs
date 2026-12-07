@@ -1,5 +1,6 @@
 use delta_kernel::expressions::Scalar;
 use futures::TryStreamExt;
+use ldrs::error::Shutdown;
 use ldrs::ldrs_config::{execute_configs, infer_env_type, parse_tables, resolve_delta_targets};
 use ldrs::results::Results;
 use ldrs_delta::{
@@ -500,6 +501,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -608,6 +610,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -654,6 +657,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -1136,6 +1140,7 @@ tables:
         &ldrs_env,
         &tokio::runtime::Handle::current(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -1306,6 +1311,7 @@ tables:
             &ldrs_env,
             rt.handle(),
             &Results::default(),
+            &Shutdown::default(),
         )
         .await
         .unwrap();
@@ -1377,6 +1383,7 @@ tables:
             &ldrs_env,
             rt.handle(),
             &Results::default(),
+            &Shutdown::default(),
         )
         .await
     };

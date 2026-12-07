@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Suppresses the CLI's own result rendering. Without it any row-returning statement writes a
@@ -345,11 +346,52 @@ async fn a_load_failed_by_its_source_reports_the_source_error() {
         })],
     };
 
-    let err = run_task(&tokio::runtime::Handle::current(), &HashMap::new(), task)
-        .await
-        .expect_err("a broken source must fail the load");
+    let cancel = AtomicBool::new(false);
+    let err = run_task(
+        &tokio::runtime::Handle::current(),
+        &HashMap::new(),
+        task,
+        &cancel,
+    )
+    .await
+    .expect_err("a broken source must fail the load");
     let err = format!("{err:#}");
     assert!(err.contains("SOURCE_BROKE"), "got: {err}");
+
+    let _ = std::fs::remove_file(fixture);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn a_load_stopped_mid_stream_settles_its_source() {
+    let (fixture, _) = write_ipc_fixture("ldrs_spawn_stopped.arrows", 32, 2000);
+    let dir = std::env::temp_dir().join("ldrs_spawn_stopped");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let task = Task {
+        name: "stopped".to_string(),
+        source: SourceSpec::Spawned(shell_source(format!("cat '{}'", fixture.display()), None)),
+        dests: vec![DestSpec::Pq(PqDest {
+            url: format!("file://{}/", dir.display()),
+            namer: Box::new(|_| Ok("part-0.parquet".to_string())),
+            bloom_filters: vec![],
+            max_rows: None,
+            max_bytes: None,
+            columns: vec![],
+            target: "part-0.parquet".to_string(),
+        })],
+    };
+
+    let cancel = AtomicBool::new(true);
+    let (rt, pools) = (tokio::runtime::Handle::current(), HashMap::new());
+    let load = run_task(&rt, &pools, task, &cancel);
+    let err = tokio::time::timeout(Duration::from_secs(60), load)
+        .await
+        .expect("a stopped load deadlocked on its source")
+        .expect_err("a cancelled load must fail");
+    let err = format!("{err:#}");
+    assert!(err.contains("load cancelled"), "got: {err}");
 
     let _ = std::fs::remove_file(fixture);
     let _ = std::fs::remove_dir_all(dir);

@@ -4,7 +4,8 @@
 
 use std::pin::pin;
 
-use arrow_array::RecordBatch;
+use arrow::ffi_stream::RecordBatchStreamReader;
+use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use futures::Stream;
 use ldrs_arrow::ColumnSpec;
@@ -17,11 +18,12 @@ use url::Url;
 use crate::plan::SourceSpec;
 use crate::spawn::{resolve_schema, spawn_arrow_source};
 
-/// The source stream shapes the executor drives: a parquet file stream, or a channel receiver
-/// (spawned process today; FFI / stdin later).
+/// The source stream shapes the executor drives: a parquet file stream, a channel receiver
+/// (spawned process), or an Arrow C stream reader.
 pub enum StreamType {
     Parquet(ParquetRecordBatchStream<SpawnedStoreReader>),
     Receiver(ReceiverStream<Result<RecordBatch, anyhow::Error>>),
+    Reader(RecordBatchStreamReader),
 }
 
 impl Stream for StreamType {
@@ -36,6 +38,9 @@ impl Stream for StreamType {
                 .poll_next(cx)
                 .map(|opt| opt.map(|res| res.map_err(Into::into))),
             StreamType::Receiver(stream) => pin!(stream).poll_next(cx),
+            StreamType::Reader(reader) => std::task::Poll::Ready(
+                tokio::task::block_in_place(|| reader.next()).map(|res| res.map_err(Into::into)),
+            ),
         }
     }
 }
@@ -89,5 +94,12 @@ pub async fn open_source(
                 source_files: None,
             })
         }
+        SourceSpec::ArrowStream(reader) => Ok(SrcStream {
+            schema: Some(reader.schema()),
+            stream_type: StreamType::Reader(reader),
+            source_cols: vec![],
+            cleanup_handle: None,
+            source_files: None,
+        }),
     }
 }

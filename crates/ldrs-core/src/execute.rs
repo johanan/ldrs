@@ -4,9 +4,12 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
 use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit as ArrowTimeUnit};
 use deadpool_postgres::Pool;
+use futures::{StreamExt, stream};
 use ldrs_arrow::{
     ArrowColumnTransformStrategy, ColumnSpec, TimeUnit, build_arrow_transform_strategy,
     build_source_and_target_schema,
@@ -26,11 +29,13 @@ use crate::source::open_source;
 
 /// Run one resolved task: open the source, build the sinks against its schema, drive the stream
 /// into them, settle the source, and finish. Returns the phase output, or `None` when the source
-/// produced no schema (nothing to load). Errors on a stream, settlement, or sink-build failure.
+/// produced no schema (nothing to load). Errors on a stream, settlement, or sink-build failure, or
+/// when `cancel` is set before the stream ends.
 pub async fn run_task(
     cloud_io_rt: &tokio::runtime::Handle,
     pg_pools: &HashMap<String, Pool>,
     task: Task,
+    cancel: &AtomicBool,
 ) -> Result<Option<PhaseOutput>, anyhow::Error> {
     let src = open_source(task.source, cloud_io_rt).await?;
     let cleanup_handle = src.cleanup_handle;
@@ -45,7 +50,12 @@ pub async fn run_task(
                 false => Transforms::PerDest(per_dest),
             };
             let mut sinks = build_sinks(resolved, pg_pools, cloud_io_rt).await?;
-            match drive(src.stream_type, &mut sinks, &transforms).await {
+            let mut inner = src.stream_type;
+            let stream = stream::poll_fn(move |cx| match cancel.load(Ordering::Relaxed) {
+                true => Poll::Ready(Some(Err(anyhow::anyhow!("load cancelled")))),
+                false => inner.poll_next_unpin(cx),
+            });
+            match drive(stream, &mut sinks, &transforms).await {
                 Ok(rows) => {
                     // Settle the source before committing. A spawned source that dies mid-stream
                     // leaves a truncated but error-free batch stream, so its exit status is the only
@@ -375,6 +385,18 @@ mod tests {
     use super::*;
 
     use arrow_schema::Field;
+
+    /// Compile-time check that the `run_task` future is `Send`.
+    #[allow(dead_code)]
+    fn run_task_is_send(
+        rt: &tokio::runtime::Handle,
+        pools: &HashMap<String, Pool>,
+        task: Task,
+        cancel: &AtomicBool,
+    ) {
+        fn assert_send<T: Send>(_: T) {}
+        assert_send(run_task(rt, pools, task, cancel));
+    }
 
     fn schema_of(unit: ArrowTimeUnit, tz: Option<&str>) -> SchemaRef {
         Arc::new(Schema::new(vec![

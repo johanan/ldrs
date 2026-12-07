@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.28.0] - 2026-12-07
+
+### Dependencies
+
+- *(deps)* Upgrade and remove deps
+
+parking_lot and rstest removed.
+
+
+### Features
+
+- *(cli)* SIGINT and SIGTERM
+
+Properly handle these signals. Tries to cleanly exit the current open
+stream and task. Unless a second signal is sent, then immediately exits.
+Which could lead to artifacts being left over.
+
+- *(core)* Arrow C stream source
+
+Can now accept streams through the FFI stream reader.
+
+
 ## [0.27.0] - 2026-12-01
 
 ### Features

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::{fs, io};
 
@@ -5,7 +7,7 @@ use anyhow::Context;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use dotenvy::dotenv;
 use ldrs::cli_schema;
-use ldrs::error::RunError;
+use ldrs::error::{RunError, Shutdown};
 use ldrs::ldrs_config::config::LdrsConfig;
 use ldrs::ldrs_config::{
     DeltaTarget, execute_configs, infer_env_type, parse_tables, register_from_config,
@@ -15,7 +17,8 @@ use ldrs::ldrs_env::get_all_ldrs_env_vars;
 use ldrs::results::Results;
 use ldrs_delta::{OperationConfig, Retention, execute_plan, plan_optimize, vacuum};
 use serde_yaml::{Mapping, Value};
-use tracing::{error, info};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Subcommand)]
@@ -326,9 +329,11 @@ async fn run_vacuum(
     dry_run: bool,
     cloud_io: &tokio::runtime::Handle,
     _results: &Results,
-) -> Result<(), anyhow::Error> {
+    shutdown: &Shutdown,
+) -> Result<(), RunError> {
     let mut failed = Vec::new();
     for target in targets {
+        shutdown.check()?;
         info!(target = %target.target, url = %target.table_path, "vacuuming");
         if let Err(e) = vacuum_target(&target, args, dry_run, cloud_io).await {
             error!(target = %target.target, "vacuum failed: {e:#}");
@@ -344,9 +349,11 @@ async fn run_optimize(
     dry_run: bool,
     cloud_io: &tokio::runtime::Handle,
     _results: &Results,
-) -> Result<(), anyhow::Error> {
+    shutdown: &Shutdown,
+) -> Result<(), RunError> {
     let mut failed = Vec::new();
     for target in targets {
+        shutdown.check()?;
         info!(target = %target.target, url = %target.table_path, "optimizing");
         if let Err(e) = optimize_target(&target, args, dry_run, cloud_io).await {
             error!(target = %target.target, "optimize failed: {e:#}");
@@ -362,9 +369,11 @@ async fn run_maintenance(
     vacuum: &VacuumArgs,
     cloud_io: &tokio::runtime::Handle,
     _results: &Results,
-) -> Result<(), anyhow::Error> {
+    shutdown: &Shutdown,
+) -> Result<(), RunError> {
     let mut failed = Vec::new();
     for target in targets {
+        shutdown.check()?;
         info!(target = %target.target, url = %target.table_path, "maintaining");
         if let Err(phases) = maintain_target(&target, optimize, vacuum, cloud_io).await {
             error!(target = %target.target, "maintenance incomplete: {phases}");
@@ -375,14 +384,14 @@ async fn run_maintenance(
 }
 
 /// A run that could not finish every table exits non-zero naming them, whatever else it managed.
-fn report_failures(verb: &str, failed: Vec<String>) -> Result<(), anyhow::Error> {
+fn report_failures(verb: &str, failed: Vec<String>) -> Result<(), RunError> {
     match failed.is_empty() {
         true => Ok(()),
-        false => Err(anyhow::anyhow!(
+        false => Err(RunError::Fatal(anyhow::anyhow!(
             "{verb} failed for {} table(s): {}",
             failed.len(),
             failed.join(", ")
-        )),
+        ))),
     }
 }
 
@@ -469,7 +478,32 @@ fn results_path(destination: &Destination) -> Option<&str> {
     args.as_deref()
 }
 
-/// Exits 1 when the task can be re-run, 3 when a destination committed and the retry is a repair.
+/// The first SIGINT or SIGTERM requests a shutdown; a second exits with 128 plus its number.
+async fn listen(shutdown: Arc<Shutdown>) {
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        warn!("could not install signal handlers");
+        return;
+    };
+    let first = tokio::select! {
+        _ = interrupt.recv() => 2,
+        _ = terminate.recv() => 15,
+    };
+    shutdown.signal.store(first, Ordering::Relaxed);
+    shutdown.requested.store(true, Ordering::Release);
+    info!("Signal received, shutting down.");
+    let second = tokio::select! {
+        _ = interrupt.recv() => 2,
+        _ = terminate.recv() => 15,
+    };
+    info!("ldrs has quit.");
+    std::process::exit(128 + second);
+}
+
+/// Exits 1 when the task can be re-run, 3 when a destination committed and the retry is a repair,
+/// and 128 plus the signal number when a signal stopped the run.
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -516,6 +550,9 @@ fn run() -> Result<(), RunError> {
         .build()
         .with_context(|| "Unable to create cloud io tokio runtime")?;
 
+    let shutdown = Arc::new(Shutdown::default());
+    main_rt.spawn(listen(shutdown.clone()));
+
     let command_exec = main_rt.block_on(async {
         // Opened before any command runs, so an unwritable path fails with nothing else done yet.
         let results = Results::create(results_path(&destination))?;
@@ -527,34 +564,88 @@ fn run() -> Result<(), RunError> {
                 let config: LdrsConfig =
                     serde_yaml::from_str(&config_string).context("Could not parse the config")?;
                 let configs = parse_tables(&config, infer_env_type("LDRS_SRC", &ldrs_env))?;
-                execute_configs(configs, args.select, &ldrs_env, rt.handle(), &results).await
+                execute_configs(
+                    configs,
+                    args.select,
+                    &ldrs_env,
+                    rt.handle(),
+                    &results,
+                    &shutdown,
+                )
+                .await
             }
             Destination::Delta { command } => match command {
                 DeltaCommands::Vacuum(args) => {
                     let targets = targets_from_config(&args.config)?;
-                    run_vacuum(targets, &args.vacuum, args.dry_run, rt.handle(), &results).await
+                    run_vacuum(
+                        targets,
+                        &args.vacuum,
+                        args.dry_run,
+                        rt.handle(),
+                        &results,
+                        &shutdown,
+                    )
+                    .await
                 }
                 DeltaCommands::VacuumTable(args) => {
                     let targets = vec![target_from_url(&args.url)];
-                    run_vacuum(targets, &args.vacuum, args.dry_run, rt.handle(), &results).await
+                    run_vacuum(
+                        targets,
+                        &args.vacuum,
+                        args.dry_run,
+                        rt.handle(),
+                        &results,
+                        &shutdown,
+                    )
+                    .await
                 }
                 DeltaCommands::Optimize(args) => {
                     let targets = targets_from_config(&args.config)?;
-                    run_optimize(targets, &args.optimize, args.dry_run, rt.handle(), &results).await
+                    run_optimize(
+                        targets,
+                        &args.optimize,
+                        args.dry_run,
+                        rt.handle(),
+                        &results,
+                        &shutdown,
+                    )
+                    .await
                 }
                 DeltaCommands::OptimizeTable(args) => {
                     let targets = vec![target_from_url(&args.url)];
-                    run_optimize(targets, &args.optimize, args.dry_run, rt.handle(), &results).await
+                    run_optimize(
+                        targets,
+                        &args.optimize,
+                        args.dry_run,
+                        rt.handle(),
+                        &results,
+                        &shutdown,
+                    )
+                    .await
                 }
                 DeltaCommands::Maintenance(args) => {
                     let targets = targets_from_config(&args.config)?;
-                    run_maintenance(targets, &args.optimize, &args.vacuum, rt.handle(), &results)
-                        .await
+                    run_maintenance(
+                        targets,
+                        &args.optimize,
+                        &args.vacuum,
+                        rt.handle(),
+                        &results,
+                        &shutdown,
+                    )
+                    .await
                 }
                 DeltaCommands::MaintenanceTable(args) => {
                     let targets = vec![target_from_url(&args.url)];
-                    run_maintenance(targets, &args.optimize, &args.vacuum, rt.handle(), &results)
-                        .await
+                    run_maintenance(
+                        targets,
+                        &args.optimize,
+                        &args.vacuum,
+                        rt.handle(),
+                        &results,
+                        &shutdown,
+                    )
+                    .await
                 }
                 DeltaCommands::Register(args) => {
                     let config_string = fs::read_to_string(&args.config)
@@ -564,16 +655,16 @@ fn run() -> Result<(), RunError> {
                         .context("Could not parse the config")?;
                     let configs = parse_tables(&config, infer_env_type("LDRS_SRC", &ldrs_env))?;
                     let failed =
-                        register_from_config(configs, args.select, &ldrs_env, &results).await?;
+                        register_from_config(configs, args.select, &ldrs_env, &results, &shutdown)
+                            .await?;
                     report_failures("register", failed)
                 }
-            }
-            .map_err(RunError::from),
+            },
             Destination::Run(args) => {
                 let ldrs_env = get_all_ldrs_env_vars();
                 let configs =
                     parse_tables(&run_config(&args)?, infer_env_type("LDRS_SRC", &ldrs_env))?;
-                execute_configs(configs, None, &ldrs_env, rt.handle(), &results).await
+                execute_configs(configs, None, &ldrs_env, rt.handle(), &results, &shutdown).await
             }
             Destination::Schema { command } => match command {
                 None => {
@@ -604,6 +695,7 @@ fn run() -> Result<(), RunError> {
     if is_data_command {
         match &command_exec {
             Ok(()) => info!("Execution time: {:?}", end - start),
+            Err(RunError::Cancelled(_)) => info!("Shut down after {:?}", end - start),
             Err(e) => error!("Failed after {:?}: {:#}", end - start, e),
         }
     }
