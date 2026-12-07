@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-arrow.workspace = true
+arrow = { workspace = true, features = ["ffi"] }
 arrow-array.workspace = true
 arrow-schema.workspace = true
 deadpool-postgres.workspace = true
