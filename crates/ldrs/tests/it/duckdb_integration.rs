@@ -10,7 +10,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, TimeUnit};
 use futures::TryStreamExt;
-use ldrs::error::RunError;
+use ldrs::error::{RunError, Shutdown};
 use ldrs::ldrs_config::{execute_configs, infer_env_type, parse_tables};
 use ldrs::results::Results;
 use ldrs_parquet::builder_from_string;
@@ -41,6 +41,7 @@ async fn run(config: &str, ldrs_env: &[(String, String)]) -> Result<(), RunError
         ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     tokio::runtime::Handle::current().spawn_blocking(move || drop(rt));

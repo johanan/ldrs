@@ -1,5 +1,6 @@
 use arrow_schema::DataType;
 use ldrs::{
+    error::Shutdown,
     ldrs_config::{execute_configs, infer_env_type, parse_tables},
     results::Results,
 };
@@ -58,6 +59,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -108,6 +110,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &results,
+        &Shutdown::default(),
     )
     .await
     .expect_err("an unwritable results file must fail the run");
@@ -158,6 +161,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -208,6 +212,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -262,6 +267,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -320,6 +326,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     assert!(
@@ -381,6 +388,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -448,6 +456,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();

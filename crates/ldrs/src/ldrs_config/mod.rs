@@ -3,6 +3,7 @@ pub mod field_validation;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal};
+use std::sync::atomic::AtomicBool;
 
 use deadpool_postgres::Pool;
 use futures::future::join_all;
@@ -18,7 +19,7 @@ use ldrs_storage::join_into_url;
 use tracing::{debug, error, info, warn};
 use url::Url;
 
-use crate::error::RunError;
+use crate::error::{RunError, Shutdown};
 use crate::ldrs_env::{ambient_env, starts_with_ignore_ascii_case};
 use crate::register::{register_sf, resolve_registers, run_register};
 use crate::results::{ResultLine, Results};
@@ -292,7 +293,8 @@ pub async fn register_from_config(
     select: Option<Vec<String>>,
     ldrs_env: &[(String, String)],
     results: &Results,
-) -> Result<Vec<String>, anyhow::Error> {
+    shutdown: &Shutdown,
+) -> Result<Vec<String>, RunError> {
     let exec_env = ExecutionEnv::create(ldrs_env);
     let ambient = ambient_env();
     let mut declared = 0usize;
@@ -308,6 +310,7 @@ pub async fn register_from_config(
         for pair in task.dests.iter().zip(registers) {
             match pair {
                 (LdrsDestination::Delta(delta), Some(register)) => {
+                    shutdown.check()?;
                     declared += 1;
                     let target = context.render_template(delta_target_name(delta))?;
                     let table_path = delta_table_path(&target, ldrs_env)?;
@@ -332,7 +335,9 @@ pub async fn register_from_config(
     }
 
     match declared {
-        0 => Err(anyhow::anyhow!("the config declares no register blocks")),
+        0 => Err(RunError::Fatal(anyhow::anyhow!(
+            "the config declares no register blocks"
+        ))),
         _ => Ok(failed),
     }
 }
@@ -343,6 +348,7 @@ pub async fn execute_configs(
     ldrs_env: &[(String, String)],
     cloud_io_rt: &tokio::runtime::Handle,
     results: &Results,
+    shutdown: &Shutdown,
 ) -> Result<(), RunError> {
     let filtered_tasks = select_tasks(tasks, select);
     debug!("Tasks to be run {:?}", filtered_tasks);
@@ -379,6 +385,7 @@ pub async fn execute_configs(
     let total_tasks = filtered_tasks.len();
     let mut outcomes: Vec<(String, Result<Option<u64>, RunError>)> = Vec::new();
     for (i, task) in filtered_tasks.into_iter().enumerate() {
+        shutdown.check()?;
         let task_start = std::time::Instant::now();
         debug!("Task: {:?}", task);
         // owned so it can still name the task in the completion line, after `task` is moved
@@ -394,6 +401,7 @@ pub async fn execute_configs(
             cloud_io_rt,
             &pg_pools,
             results,
+            &shutdown.requested,
         )
         .await;
         let task_end = std::time::Instant::now();
@@ -402,6 +410,9 @@ pub async fn execute_configs(
         match &outcome {
             Ok(rows) => info!(name = %task_name, rows, elapsed_ms, "Task completed"),
             Err(e) => error!(name = %task_name, elapsed_ms, "{e:#}"),
+        }
+        if outcome.is_err() {
+            shutdown.check()?;
         }
         outcomes.push((task_name, outcome));
     }
@@ -498,6 +509,7 @@ pub async fn execute_task(
     cloud_io_rt: &tokio::runtime::Handle,
     pg_pools: &HashMap<String, Pool>,
     results: &Results,
+    cancel: &AtomicBool,
 ) -> Result<Option<u64>, RunError> {
     let name = task.src.name().to_string();
     let finalize_items = task.finalize;
@@ -517,7 +529,7 @@ pub async fn execute_task(
         dests,
     };
 
-    let phase = match run_task(cloud_io_rt, pg_pools, task).await? {
+    let phase = match run_task(cloud_io_rt, pg_pools, task, cancel).await? {
         Some(phase) => phase,
         None => return Ok(None),
     };

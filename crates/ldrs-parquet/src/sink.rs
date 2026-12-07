@@ -173,7 +173,7 @@ impl ParquetSink {
                         self.current_filename, abort_err
                     );
                 }
-                self.delete_completed().await;
+                Self::delete_completed(&self.store, &self.base_path, &self.results).await;
                 return Err(e.into());
             }
             match w.finish().await {
@@ -182,7 +182,7 @@ impl ParquetSink {
                     self.results.push((self.current_filename, metadata, size));
                 }
                 Err(e) => {
-                    self.delete_completed().await;
+                    Self::delete_completed(&self.store, &self.base_path, &self.results).await;
                     return Err(e.into());
                 }
             }
@@ -207,10 +207,14 @@ impl ParquetSink {
         Ok(vec![(filename, metadata, size)])
     }
 
-    async fn delete_completed(&self) {
-        for (filename, _, _) in &self.results {
-            let path = join_relative(&self.base_path, filename);
-            if let Err(e) = self.store.delete(&path).await {
+    async fn delete_completed(
+        store: &Arc<dyn ObjectStore>,
+        base_path: &Path,
+        results: &[(String, ParquetMetaData, u64)],
+    ) {
+        for (filename, _, _) in results {
+            let path = join_relative(base_path, filename);
+            if let Err(e) = store.delete(&path).await {
                 warn!("could not delete {}: {}", filename, e);
             }
         }
@@ -224,7 +228,7 @@ impl ParquetSink {
         {
             warn!("could not abort upload of {}: {}", self.current_filename, e);
         }
-        self.delete_completed().await;
+        Self::delete_completed(&self.store, &self.base_path, &self.results).await;
     }
 }
 

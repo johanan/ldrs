@@ -206,6 +206,9 @@ impl DeltaMergeSink {
         cloud_io: &Handle,
     ) -> Result<Self, anyhow::Error> {
         crate::refuse_non_micros_timestamps(&schema)?;
+        if merge_config.merge_keys.is_empty() {
+            anyhow::bail!("merge_keys cannot be empty");
+        }
         for key in &merge_config.merge_keys {
             if schema.column_with_name(key).is_none() {
                 anyhow::bail!("merge key '{key}' is not a column of the source");

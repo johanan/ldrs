@@ -1,4 +1,4 @@
-use ldrs::error::RunError;
+use ldrs::error::{RunError, Shutdown};
 use ldrs::ldrs_config::{execute_configs, infer_env_type, parse_tables};
 use ldrs::results::Results;
 use ldrs_postgres::create_connection;
@@ -28,6 +28,7 @@ async fn run(config: &str) -> Result<(), RunError> {
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     tokio::runtime::Handle::current().spawn_blocking(move || drop(rt));
@@ -176,6 +177,7 @@ async fn file_drop(connections: u16) {
             &ldrs_env,
             rt.handle(),
             &Results::default(),
+            &Shutdown::default(),
         )
         .await;
         assert_eq!(ex.is_ok(), true);
@@ -236,6 +238,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     let ex_err = ex.expect_err("an unknown role must fail the run");
@@ -303,6 +306,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     assert!(ex.is_ok(), "ldrs exec should succeed: {:?}", ex.err());
@@ -436,6 +440,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     assert!(ex.is_ok(), "ldrs exec should succeed: {:?}", ex.err());
@@ -512,6 +517,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     assert!(ex.is_err(), "load should fail on the invalid post_sql");
@@ -576,6 +582,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     assert!(ex.is_ok(), "ldrs exec should succeed: {:?}", ex.err());
@@ -663,6 +670,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await
     .unwrap();
@@ -731,6 +739,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     tokio::runtime::Handle::current().spawn_blocking(move || drop(rt));
@@ -819,6 +828,7 @@ tables:
             &ldrs_env,
             rt.handle(),
             &Results::default(),
+            &Shutdown::default(),
         )
         .await;
         assert!(ex.is_ok(), "run {run} should succeed: {:?}", ex.err());
@@ -885,6 +895,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     assert!(ex.is_ok(), "ldrs exec should succeed: {:?}", ex.err());
@@ -952,6 +963,7 @@ tables:
             &ldrs_env,
             rt.handle(),
             &Results::default(),
+            &Shutdown::default(),
         )
         .await;
         assert!(ex.is_ok(), "run {run} should succeed: {:?}", ex.err());
@@ -1031,6 +1043,7 @@ tables:
         &ldrs_env,
         rt.handle(),
         &Results::default(),
+        &Shutdown::default(),
     )
     .await;
     tokio::runtime::Handle::current().spawn_blocking(move || drop(rt));
