@@ -1,4 +1,4 @@
-use ldrs_arrow::ColumnSpec;
+use crate::column_spec::ColumnSpec;
 
 pub enum SchemaMode {
     Strict,

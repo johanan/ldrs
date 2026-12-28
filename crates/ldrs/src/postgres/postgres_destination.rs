@@ -1,6 +1,6 @@
 use std::num::NonZeroU16;
 
-use ldrs_arrow::ColumnSpec;
+use crate::column_spec::ColumnSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

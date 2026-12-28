@@ -292,6 +292,7 @@ mod tests {
             name: "events".to_string(),
             sql: "SELECT 1".to_string(),
             pre_sql: None,
+            column_dialect: None,
         }
     }
 

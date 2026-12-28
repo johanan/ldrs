@@ -1,7 +1,6 @@
 use crate::{
     delta::{self, DeltaCommon, DeltaDestination, DeltaMerge, RegisterSpec, SfRegister},
     file_source::FileSource,
-    finalize::{FinalizeItem, SfFinalize},
     ldrs_config::field_validation::{UnknownKey, extract_props, find_unknown_keys},
     ldrs_duckdb::duckdb_source::{DuckDbBlock, DuckDbSource},
     ldrs_snowflake::snowflake_source::{
@@ -13,12 +12,11 @@ use crate::{
 
 use std::collections::HashSet;
 
+use crate::column_spec::ColumnSpec;
 use anyhow::Context;
-use ldrs_arrow::ColumnSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
-use tracing::warn;
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct LdrsConfig {
@@ -36,16 +34,6 @@ pub struct LdrsConfig {
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub destinations: Option<Vec<Value>>,
-    /// Post-load finalize items: each runs a Lua handler against a resolved target after the load.
-    /// The shared default for any table that doesn't declare its own `finalize:`. Whole-array
-    /// supersede, never merged.
-    #[serde(default)]
-    #[schemars(with = "Option<Vec<serde_json::Value>>")]
-    pub finalize: Option<Vec<Value>>,
-    /// Run-level Lua module files, loadable via `require` in every finalize handler. A handler's
-    /// item can add its own `lua_modules`, which win on a same-stem collision.
-    #[serde(default)]
-    pub lua_modules: Option<Vec<String>>,
     #[schemars(with = "Vec<serde_json::Value>")]
     pub tables: Vec<serde_yaml::Value>,
 }
@@ -63,6 +51,16 @@ impl LdrsSource {
             LdrsSource::File(fs) => &fs.name,
             LdrsSource::SF(sf) => sf.get_name(),
             LdrsSource::DuckDb(duck) => duck.get_name(),
+        }
+    }
+
+    pub fn column_dialects(&self) -> Vec<ColumnDialect> {
+        match self {
+            LdrsSource::File(fs) => fs.column_dialect.clone().unwrap_or_default(),
+            LdrsSource::SF(sf) => sf
+                .column_dialect()
+                .unwrap_or_else(|| vec![ColumnDialect::Snowflake]),
+            LdrsSource::DuckDb(duck) => duck.block().column_dialect.clone().unwrap_or_default(),
         }
     }
 }
@@ -102,13 +100,16 @@ impl LdrsDestination {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnDialect {
+    Snowflake,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct LdrsParsedConfig {
     pub src: LdrsSource,
     pub dests: Vec<LdrsDestination>,
-    pub finalize: Vec<FinalizeItem>,
-    /// Run-level Lua modules, merged under each finalize item's own list.
-    pub lua_modules: Vec<String>,
     pub unknown_keys: Vec<UnknownKey>,
 }
 
@@ -276,36 +277,6 @@ pub fn parse_dest(value: Value) -> Result<LdrsDestination, anyhow::Error> {
     }
 }
 
-/// Field names allowed by a parsed finalize item's kind (for unknown-key validation).
-fn finalize_known_fields(item: &FinalizeItem) -> Vec<String> {
-    match item {
-        FinalizeItem::Sf(_) => extract_props::<SfFinalize>(),
-    }
-}
-
-/// Resolve a table's finalize list
-fn parse_finalize(
-    table: &Value,
-    config: &LdrsConfig,
-) -> Result<(Vec<FinalizeItem>, Vec<UnknownKey>), anyhow::Error> {
-    let blocks = match table.get("finalize") {
-        Some(Value::Sequence(seq)) => seq.clone(),
-        Some(_) => anyhow::bail!("`finalize` must be a list"),
-        None => config.finalize.clone().unwrap_or_default(),
-    };
-    let mut items = Vec::new();
-    let mut unknown_keys = Vec::new();
-    for raw in blocks {
-        let item: FinalizeItem =
-            serde_yaml::from_value(raw.clone()).with_context(|| "failed to parse finalize item")?;
-        let fields = finalize_known_fields(&item);
-        let allowed: HashSet<&str> = fields.iter().map(String::as_str).chain(["run"]).collect();
-        unknown_keys.extend(find_unknown_keys(&raw, &allowed));
-        items.push(item);
-    }
-    Ok((items, unknown_keys))
-}
-
 /// The table block is the source; each `destinations:` entry is its own destination, inheriting
 /// the table's `name` and `columns`.
 pub fn parse_table(
@@ -361,56 +332,20 @@ pub fn parse_table(
     let src_allowed: HashSet<&str> = src_fields
         .iter()
         .map(String::as_str)
-        .chain(["src", "destinations", "columns", "merge_keys", "finalize"])
+        .chain(["src", "destinations", "columns", "merge_keys"])
         .collect();
-
-    let (finalize, finalize_unknowns) = parse_finalize(&table, config)?;
-    let lua_modules = config.lua_modules.clone().unwrap_or_default();
-    warn_module_collisions(&lua_modules, &finalize);
 
     let unknown_keys = per_block_unknowns
         .into_iter()
         .flatten()
         .chain(find_unknown_keys(&table, &src_allowed))
-        .chain(finalize_unknowns)
         .collect();
 
     Ok(LdrsParsedConfig {
         src,
         dests,
-        finalize,
-        lua_modules,
         unknown_keys,
     })
-}
-
-/// Parse-time module-name checks, surfaced before a load runs rather than at `require` time.
-fn warn_module_collisions(run_modules: &[String], items: &[FinalizeItem]) {
-    let warn_list = |scope: &str, modules: &[String]| {
-        let mut seen: Vec<String> = Vec::new();
-        for path in modules {
-            let Ok(stem) = crate::finalize::module_stem(path) else {
-                continue;
-            };
-            if stem == crate::finalize::LDRS_MODULE {
-                warn!("lua module '{path}' ({scope}) is shadowed by the reserved `ldrs` module");
-            }
-            if seen.contains(&stem) {
-                warn!("duplicate lua module stem '{stem}' in {scope}: later entry wins");
-            }
-            seen.push(stem);
-        }
-        seen
-    };
-    let run_stems = warn_list("lua_modules", run_modules);
-    for item in items {
-        let item_stems = warn_list("a finalize item's lua_modules", item.lua_modules());
-        for stem in &item_stems {
-            if run_stems.contains(stem) {
-                warn!("finalize item lua module '{stem}' overrides the run-level module");
-            }
-        }
-    }
 }
 
 /// A table's `destinations:`, or the top-level default if the table has none.
@@ -451,10 +386,11 @@ mod tests {
             sql: String::new(),
             name: String::new(),
             param_keys: None,
+            column_dialect: None,
         }));
         let mut got = source_known_fields(&src);
         got.sort();
-        assert_eq!(got, vec!["name", "param_keys", "sql"]);
+        assert_eq!(got, vec!["column_dialect", "name", "param_keys", "sql"]);
     }
 
     #[test]
@@ -476,10 +412,11 @@ mod tests {
         let src = LdrsSource::File(FileSource {
             name: String::new(),
             filename: None,
+            column_dialect: None,
         });
         let mut got = source_known_fields(&src);
         got.sort();
-        assert_eq!(got, vec!["filename", "name"]);
+        assert_eq!(got, vec!["column_dialect", "filename", "name"]);
     }
 
     #[test]
@@ -954,128 +891,115 @@ tables:
         assert!(validate_configs(&configs).is_ok());
     }
 
-    #[test]
-    fn top_level_finalize_applies_to_tables() {
-        let yaml = r#"
-version: 2
-src: file
-destinations:
-  - dest: delta.overwrite
-finalize:
-  - run: sf
-    lua: sf_register.lua
-tables:
-  - name: public.users
-    columns:
-      - { type: uuid, name: id }
-"#;
-        let configs =
-            crate::ldrs_config::parse_tables(&serde_yaml::from_str(yaml).unwrap(), None).unwrap();
-        assert_eq!(configs[0].finalize.len(), 1);
-        match &configs[0].finalize[0] {
-            FinalizeItem::Sf(sf) => {
-                assert_eq!(sf.lua, "sf_register.lua");
-                assert_eq!(sf.target, None);
-            }
-        }
+    fn sf_query(column_dialect: Option<Vec<ColumnDialect>>) -> LdrsSource {
+        LdrsSource::SF(SFSource::Query(SFQuery {
+            sql: String::new(),
+            name: String::new(),
+            param_keys: None,
+            column_dialect,
+        }))
+    }
+
+    fn duckdb(column_dialect: Option<Vec<ColumnDialect>>) -> LdrsSource {
+        LdrsSource::DuckDb(DuckDbSource::Query(DuckDbBlock {
+            name: String::new(),
+            sql: String::new(),
+            pre_sql: None,
+            column_dialect,
+        }))
     }
 
     #[test]
-    fn table_finalize_supersedes_top_level() {
-        let yaml = r#"
-version: 2
-src: file
-destinations:
-  - dest: delta.overwrite
-finalize:
-  - run: sf
-    lua: default.lua
-tables:
-  - name: public.users
-    columns:
-      - { type: uuid, name: id }
-    finalize:
-      - run: sf
-        target: "custom.{{ table_of name }}"
-        lua: custom.lua
-"#;
-        let configs =
-            crate::ldrs_config::parse_tables(&serde_yaml::from_str(yaml).unwrap(), None).unwrap();
-        assert_eq!(configs[0].finalize.len(), 1);
-        match &configs[0].finalize[0] {
-            FinalizeItem::Sf(sf) => {
-                assert_eq!(sf.lua, "custom.lua");
-                assert_eq!(sf.target.as_deref(), Some("custom.{{ table_of name }}"));
-            }
-        }
-    }
-
-    #[test]
-    fn finalize_unsupported_run_kind_errors() {
-        let yaml = r#"
-version: 2
-src: file
-destinations:
-  - dest: delta.overwrite
-finalize:
-  - run: bigquery
-    lua: x.lua
-tables:
-  - name: users
-    columns:
-      - { type: uuid, name: id }
-"#;
-        let err = crate::ldrs_config::parse_tables(&serde_yaml::from_str(yaml).unwrap(), None)
-            .unwrap_err();
-        assert!(err.to_string().contains("finalize item"), "got: {}", err);
-    }
-
-    #[test]
-    fn finalize_missing_lua_errors() {
-        let yaml = r#"
-version: 2
-src: file
-destinations:
-  - dest: delta.overwrite
-finalize:
-  - run: sf
-tables:
-  - name: users
-    columns:
-      - { type: uuid, name: id }
-"#;
-        let err = crate::ldrs_config::parse_tables(&serde_yaml::from_str(yaml).unwrap(), None)
-            .unwrap_err();
-        assert!(err.to_string().contains("finalize item"), "got: {}", err);
-    }
-
-    #[test]
-    fn finalize_unknown_key_is_flagged() {
-        let yaml = r#"
-version: 2
-src: file
-destinations:
-  - dest: delta.overwrite
-finalize:
-  - run: sf
-    lua: x.lua
-    targett: oops
-tables:
-  - name: users
-    columns:
-      - { type: uuid, name: id }
-"#;
-        let configs =
-            crate::ldrs_config::parse_tables(&serde_yaml::from_str(yaml).unwrap(), None).unwrap();
-        let flagged: Vec<&str> = configs[0]
-            .unknown_keys
-            .iter()
-            .map(|u| u.key.as_str())
-            .collect();
-        assert!(
-            flagged.contains(&"targett"),
-            "expected targett flagged, got: {:?}",
-            flagged
+    fn column_dialects_default_by_source_kind() {
+        let file = LdrsSource::File(FileSource {
+            name: String::new(),
+            filename: None,
+            column_dialect: None,
+        });
+        let sf_table = LdrsSource::SF(SFSource::Table(SFTable {
+            name: String::new(),
+            column_dialect: None,
+        }));
+        assert_eq!(file.column_dialects(), vec![]);
+        assert_eq!(
+            sf_query(None).column_dialects(),
+            vec![ColumnDialect::Snowflake]
         );
+        assert_eq!(sf_table.column_dialects(), vec![ColumnDialect::Snowflake]);
+        assert_eq!(duckdb(None).column_dialects(), vec![]);
+    }
+
+    #[test]
+    fn a_declared_column_dialect_replaces_the_default() {
+        assert_eq!(sf_query(Some(vec![])).column_dialects(), vec![]);
+        assert_eq!(
+            duckdb(Some(vec![ColumnDialect::Snowflake])).column_dialects(),
+            vec![ColumnDialect::Snowflake]
+        );
+    }
+
+    #[test]
+    fn column_dialect_parses_from_yaml() {
+        for src in ["sf.query", "sf"] {
+            let value: Value = serde_yaml::from_str(&format!(
+                "{{src: {src}, name: q, sql: 'select 1', column_dialect: []}}"
+            ))
+            .unwrap();
+            assert_eq!(
+                parse_src(value, &None).unwrap().column_dialects(),
+                vec![],
+                "'{src}'"
+            );
+        }
+        for src in ["sf.table", "sf"] {
+            let value: Value =
+                serde_yaml::from_str(&format!("{{src: {src}, name: t, column_dialect: []}}"))
+                    .unwrap();
+            assert_eq!(
+                parse_src(value, &None).unwrap().column_dialects(),
+                vec![],
+                "'{src}'"
+            );
+        }
+        let value: Value = serde_yaml::from_str(
+            "{src: duckdb.query, name: q, sql: 'select 1', column_dialect: [snowflake]}",
+        )
+        .unwrap();
+        assert_eq!(
+            parse_src(value, &None).unwrap().column_dialects(),
+            vec![ColumnDialect::Snowflake]
+        );
+    }
+
+    #[test]
+    fn a_malformed_column_dialect_is_an_error() {
+        for src in ["sf.query", "sf", "duckdb.query"] {
+            for dialect in ["snowflake", "[oracle]"] {
+                let value: Value = serde_yaml::from_str(&format!(
+                    "{{src: {src}, name: q, sql: 'select 1', column_dialect: {dialect}}}"
+                ))
+                .unwrap();
+                assert!(
+                    parse_src(value, &None).is_err(),
+                    "'{src}' accepted column_dialect '{dialect}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn column_dialect_comes_from_src_defaults() {
+        let yaml = r#"
+src: sf
+src_defaults:
+  column_dialect: []
+destinations:
+  - dest: arrow
+tables:
+  - name: users
+"#;
+        let configs =
+            crate::ldrs_config::parse_tables(&serde_yaml::from_str(yaml).unwrap(), None).unwrap();
+        assert_eq!(configs[0].src.column_dialects(), vec![]);
     }
 }

@@ -1,4 +1,4 @@
-use ldrs_postgres::map_colspec_to_pg_ddl;
+use ldrs_postgres::{ColumnType, column_ddl};
 
 use crate::ldrs_schema::SchemaChange;
 
@@ -6,14 +6,14 @@ impl<'a> SchemaChange<'a> {
     pub fn to_postgres_final_column_ddl(&self) -> Vec<String> {
         self.final_schema
             .iter()
-            .map(|col| map_colspec_to_pg_ddl(col))
+            .map(|col| column_ddl(col.name(), &ColumnType::from(*col)))
             .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use ldrs_arrow::ColumnSpec;
+    use crate::column_spec::ColumnSpec;
 
     use super::*;
 

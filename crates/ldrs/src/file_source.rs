@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::ldrs_config::config::ColumnDialect;
+
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(
     description = "Object-store source. Reads a file (typically Parquet) from LDRS_SRC + filename."
@@ -8,6 +10,11 @@ use serde::{Deserialize, Serialize};
 pub struct FileSource {
     pub name: String,
     pub filename: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Column metadata dialects read into ldrs types, in order. Defaults to `[]`."
+    )]
+    pub column_dialect: Option<Vec<ColumnDialect>>,
 }
 
 pub fn get_full_path(source: &FileSource) -> String {

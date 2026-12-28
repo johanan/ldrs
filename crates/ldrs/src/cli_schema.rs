@@ -1,13 +1,11 @@
+use crate::column_spec::ColumnSpec;
 use clap::Subcommand;
-use ldrs_arrow::{ColumnSpec, ColumnType};
-use ldrs_core::phase::PhaseOutput;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Value, json};
 
 use crate::{
     delta::DeltaDestination,
     file_source::FileSource,
-    finalize::{FinalizeItem, LdrsApi},
     ldrs_config::config::{ArrowDestination, LdrsConfig},
     ldrs_duckdb::duckdb_source::DuckDbSource,
     ldrs_snowflake::snowflake_source::SFSource,
@@ -25,12 +23,11 @@ pub fn columns_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// Placeholder schema for `param_keys:` (`Option<Vec<ColumnType>>`). Keeps
-/// `ColumnType` out of the pg dump; variants live in `ldrs schema columns`.
+/// Placeholder schema for `param_keys:` (`Option<Vec<String>>`).
 pub fn param_keys_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": ["array", "null"],
-        "description": "Positional column types for prepared-statement parameters. Run `ldrs schema columns` for the variant schema; see `ldrs schema usage` for LDRS_PARAM binding rules."
+        "description": "Env param keys, bound positionally. See `ldrs schema usage` for LDRS_PARAM binding rules."
     })
 }
 
@@ -38,9 +35,9 @@ fn usage_block() -> Value {
     json!({
         "yaml_config": "The schemas under `sources` and `destinations` describe the per-table block shape used inside `tables:` in YAML config files. The full YAML envelope is documented under `yaml_config`. Defaults are merged into each table block; later table-level values override.",
         "run_command": "`ldrs run` runs a single table block, parsed exactly like one entry under a config file's `tables:`. `--config-inline` is that block (YAML or JSON); `--src`/`--name`/`--sql` override the same keys in it. `--arrow` appends an Arrow IPC stdout destination to the block's `destinations:`; any other destination is declared in the block's `destinations:` list. Run `ldrs schema <kind>` to see a block's fields.",
-        "ld_command": "`ldrs ld --config <file>` runs a multi-table YAML config: each entry under `tables:` runs in order. Each table's source fans out to the destinations in its `destinations:` list. A top-level `destinations:` list is the shared default for tables that don't declare their own; `src_defaults` merges into each table's source block, and each table's `name`/`columns` are inherited into its destination blocks. `--select t1,t2` (comma-separated) runs only the named tables. A single `LDRS_SRC`/`LDRS_DEST` locates all tables; set `LDRS_SRC_<NAME>`/`LDRS_DEST_<NAME>` to point individual tables elsewhere (see env_vars). A table (or the top level) may also declare a `finalize:` list: post-load Lua handlers that run against a resolved target after the load (see `ldrs schema finalize`).",
+        "ld_command": "`ldrs ld --config <file>` runs a multi-table YAML config: each entry under `tables:` runs in order. Each table's source fans out to the destinations in its `destinations:` list. A top-level `destinations:` list is the shared default for tables that don't declare their own; `src_defaults` merges into each table's source block, and each table's `name`/`columns` are inherited into its destination blocks. `--select t1,t2` (comma-separated) runs only the named tables. A single `LDRS_SRC`/`LDRS_DEST` locates all tables; set `LDRS_SRC_<NAME>`/`LDRS_DEST_<NAME>` to point individual tables elsewhere (see env_vars).",
         "columns": "The `columns` field, when present on a destination kind, declares column transforms (rename/cast/projection). It is always a destination-side field, sources never accept `columns`. Run `ldrs schema columns` for the variant schema.",
-        "param_keys": "Positional column types for a destination's prepared statement (currently pg.delete_insert's DELETE WHERE clause). Values come from `LDRS_PARAM_*` env vars, bound positionally in lexicographic order of the env-var name; the count of types here must match the count of bound values. When present, this overrides the per-position type hint from the `LDRS_PARAM_<NAME>_<TYPE>` env-var suffix. Run `ldrs schema columns` for the type variants.",
+        "param_keys": "Env param keys for an `sf.query`, in bind order. Each names an `LDRS_PARAM_*` var by its key after the prefix and any type suffix are stripped; every key must match exactly one var. Without `param_keys`, values bind in lexicographic order of the env-var name.",
         "dotenv": "A `.env` file is loaded automatically, the working directory and its parents are searched up to root. Values do not override variables already set in the environment. ldrs only reads variables beginning with `LDRS_`; anything else is ignored.",
         "logging": "Log level is set by RUST_LOG (default `info`), read from the environment or `.env`, independent of the LDRS_ prefix rule. Examples: `RUST_LOG=error`, `RUST_LOG=debug`, `RUST_LOG=ldrs=debug` (per-target). Logs are written to stderr. A spawned child's stderr (ldrs-sf, duckdb) is captured rather than passed through: when the child fails it is quoted in the error, so a rejected query comes back with the engine's own message; when it succeeds, anything it wrote appears at debug level.",
         "duckdb_secrets": "Managed mode (`duckdb.query`) derives a `CREATE SECRET` from the src URL's scheme, scoped to that URL. No credential material is written into SQL: the secret uses `PROVIDER credential_chain`, which resolves credentials inside the child from its environment. The non-secret addressing it needs is read from the same variables object_store reads, so one set of cloud env vars configures a source and a destination alike. A read pointing outside the src URL is not covered by that scope.",
@@ -50,7 +47,7 @@ fn usage_block() -> Value {
             "LDRS_SRC_<KIND>": "Per-kind source URL (LDRS_SRC_FILE, LDRS_SRC_SF, LDRS_SRC_DUCKDB, LDRS_SRC_PG, LDRS_SRC_PQ, LDRS_SRC_DELTA); used when no per-name var matches.",
             "LDRS_SRC": "Global source URL fallback. Required for most kinds, one tier must resolve, in order LDRS_SRC_<NAME> → LDRS_SRC_<KIND> → LDRS_SRC. The URL is the base location, combined with the table's name/filename; its scheme also infers the source kind when --src is not passed: `snowflake://...` → sf, `delta+<scheme>://...` → delta, object-store URLs (`s3://`, `gs://`, `az://`, `file://`, ...) → file. A `postgres://` URL infers `pg`, which is a destination kind only: to read from Postgres, declare `--src duckdb.query` and address the table as `pg.<schema>.<table>`. A duckdb source may omit the URL entirely when its query needs no read location.",
             "LDRS_DEST[_<NAME>|_<KIND>]": "Destination location. Mirrors the source chain: LDRS_DEST_<NAME> → LDRS_DEST_<KIND> → LDRS_DEST, with the same scheme→kind inference. Required.",
-            "LDRS_PARAM_<NAME>[_<TYPE>]": "SQL parameter bindings consumed by query-shaped sources (e.g. sf.query). `LDRS_PARAM_P1=42` binds parameter `P1`. Append a type suffix to coerce: `LDRS_PARAM_P1_INT=42`. A duckdb source does not bind these positionally: it passes them to the child untouched and the query reads one by name with `getenv('LDRS_PARAM_P1')`, so no `param_keys` and no name scoping.",
+            "LDRS_PARAM_<NAME>[_<TYPE>]": "SQL parameter bindings consumed by query-shaped sources (e.g. sf.query). `LDRS_PARAM_P1=42` binds parameter `P1`. A trailing type suffix (`_INT`, `_UUID`, ...) is stripped and carries no type, so `LDRS_PARAM_P1_INT=42` also binds `P1`. A duckdb source does not bind these positionally: it passes them to the child untouched and the query reads one by name with `getenv('LDRS_PARAM_P1')`, so no `param_keys` and no name scoping.",
             "LDRS_PG_ROLE[_<TARGET>]": "Role a Postgres destination runs as, set with `SET LOCAL ROLE` in the transaction. A role in the destination URL's libpq options (`options=-c role=<name>`) takes precedence, then `LDRS_PG_ROLE_<TARGET>`, then `LDRS_PG_ROLE`.",
             "LDRS_DUCKDB_BIN[_<NAME>]": "Path to the `duckdb` binary for a duckdb source. Defaults to `duckdb` on PATH. Per-table via the name suffix, so one table can pin a different build.",
             "LDRS_DUCKDB_DB[_<NAME>]": "Database file for a duckdb source to attach, passed as duckdb's positional argument. Absent runs in memory; present also adds `-readonly`, since a source only reads.",
@@ -90,11 +87,9 @@ pub enum SchemaCommands {
     Delta,
     /// Arrow IPC stdout destination block
     Arrow,
-    /// Post-load finalize item block (`run:` selects the kind, e.g. sf)
-    Finalize,
     /// JSONL line shapes written by `--results`
     Results,
-    /// Column transform + param type vocabulary (ColumnSpec / ColumnType)
+    /// Column transform vocabulary (ColumnSpec)
     Columns,
     /// YAML config file envelope (LdrsConfig)
     Yaml,
@@ -112,7 +107,6 @@ pub fn build(command: &SchemaCommands) -> Value {
         SchemaCommands::Pq => dest_doc::<ParquetDestination>("pq"),
         SchemaCommands::Delta => dest_doc::<DeltaDestination>("delta"),
         SchemaCommands::Arrow => dest_doc::<ArrowDestination>("arrow"),
-        SchemaCommands::Finalize => finalize_doc(),
         SchemaCommands::Results => results_doc(),
         SchemaCommands::Columns => build_columns(),
         SchemaCommands::Yaml => build_yaml(),
@@ -144,28 +138,6 @@ fn dest_doc<T: JsonSchema>(kind: &str) -> Value {
     })
 }
 
-/// The post-load finalize item block (`FinalizeItem`). `run:` selects the kind;
-/// the remaining fields are that kind's config.
-fn finalize_doc() -> Value {
-    let mut g = SchemaGenerator::default();
-    let block = g.subschema_for::<FinalizeItem>();
-    let phase = g.subschema_for::<PhaseOutput>();
-    let ldrs_module: Vec<Value> = <LdrsApi as strum::IntoEnumIterator>::iter()
-        .map(|e| json!({ "name": e.name(), "doc": e.doc() }))
-        .collect();
-    json!({
-        "$defs": g.take_definitions(true),
-        "kind": "finalize",
-        "finalize": block,
-        "phase": phase,
-        "ldrs_module": ldrs_module,
-        "handler": "The `lua` file must define `finalize(phase)`: called once per item with the run's output (`phase`, schema below), it returns the command list run against the item's target. Each destination carries its resolved `target`, post-cast `columns`, and (for URL-backed destinations) `url`; Parquet lists its written files (each with `full_url`, `path`, `rows`, `size_bytes`); a Delta `result` carries the commit op (`overwrite`/`merge`, with merge stats including `skipped` for an idempotent no-op). There is a ldrs module: `local ldrs = require \"ldrs\"` The functions are listed under `ldrs_module`.",
-        "modules": "Run-level `lua_modules:` (top of the config) and per-item `lua_modules:` list Lua files loadable via `require` by file stem; a chunk returning a table is bound module-style. The lists merge, an item's same-stem entry winning; `ldrs` is reserved for the ldrs module.",
-        "execution": "Every returned command runs in order, stopping at the first error; each statement's result set is info-logged under phase=\"finalize\". The same per-task structure (`phase` schema) is what `--results` writes as its `load` line; run `ldrs schema results` for every line shape.",
-        "usage_ref": "ldrs schema usage",
-    })
-}
-
 /// The JSONL line shapes `--results` writes (`ResultLine`). `kind` selects the record.
 fn results_doc() -> Value {
     let mut g = SchemaGenerator::default();
@@ -174,23 +146,19 @@ fn results_doc() -> Value {
         "$defs": g.take_definitions(true),
         "kind": "results",
         "result_line": line,
-        "cadence": "A `load` line per task, written before any post-load phase runs, whether the load succeeded or failed. A `register` line per catalog registration that ran, which is one per delta destination that both declares a `register:` block and committed. A `finalize` line per task, only when a finalize item failed. The file is truncated at startup and each line is flushed as it is written, so a run that dies partway still inventories what landed.",
+        "cadence": "A `load` line per task, written before any post-load phase runs, whether the load succeeded or failed. A `register` line per catalog registration that ran, which is one per delta destination that both declares a `register:` block and committed. The file is truncated at startup and each line is flushed as it is written, so a run that dies partway still inventories what landed.",
         "outcomes": "`result` fields are tagged by outcome: `{\"Ok\": ...}` or `{\"Err\": \"...\"}`. This is the shape a `load` line's destinations already carry, so it reads the same everywhere in the file.",
-        "phase_ref": "ldrs schema finalize",
         "usage_ref": "ldrs schema usage",
     })
 }
 
-/// The column transform + param type vocabulary the target of the
-/// `columns`/`param_keys` placeholders in every per-kind dump.
+/// The column transform vocabulary, the target of the `columns` placeholder in every per-kind dump.
 pub fn build_columns() -> Value {
     let mut g = SchemaGenerator::default();
     let column_spec = g.subschema_for::<ColumnSpec>();
-    let column_type = g.subschema_for::<ColumnType>();
     json!({
         "$defs": g.take_definitions(true),
         "column_spec": column_spec,
-        "column_type": column_type,
         "usage_ref": "ldrs schema usage",
     })
 }
@@ -202,7 +170,7 @@ pub fn build_yaml() -> Value {
     json!({
         "$defs": g.take_definitions(true),
         "yaml_config": yaml_config,
-        "note": "Each entry under `tables:` is a source block; its destinations come from the table's or the top-level `destinations:` list (each entry a destination block). Block shapes are opaque here and depend on the src/dest kind: see `ldrs schema <kind>`. A table's or the top-level `finalize:` list holds post-load items: see `ldrs schema finalize`.",
+        "note": "Each entry under `tables:` is a source block; its destinations come from the table's or the top-level `destinations:` list (each entry a destination block). Block shapes are opaque here and depend on the src/dest kind: see `ldrs schema <kind>`.",
         "usage_ref": "ldrs schema usage",
     })
 }

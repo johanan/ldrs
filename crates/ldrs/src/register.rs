@@ -2,7 +2,6 @@ use std::ffi::OsString;
 
 use anyhow::Context;
 use futures::future::join_all;
-use ldrs_core::phase::{DestinationOutcome, PhaseOutput};
 use ldrs_storage::store_location;
 use serde::Deserialize;
 use tracing::{debug, info};
@@ -15,7 +14,7 @@ use crate::ldrs_env::{LdrsExecutionContext, ambient_env};
 use crate::ldrs_snowflake::{
     SnowflakeConnection, StatementResult, resolve_conn_creds, resolve_inherited_sf_env,
 };
-use crate::results::{ResultLine, Results};
+use crate::results::{DestLabel, DestinationOutcome, PhaseOutput, ResultLine, Results};
 
 pub(crate) struct ResolvedSfRegister {
     /// `database.schema.name`.
@@ -119,9 +118,8 @@ pub(crate) async fn run_register(
             match pair {
                 (
                     Some(register),
-                    DestinationOutcome::Delta {
-                        target,
-                        url,
+                    DestinationOutcome {
+                        label: DestLabel::Delta { target, url },
                         result: Ok(_),
                         ..
                     },

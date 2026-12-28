@@ -1,7 +1,7 @@
+pub mod columns;
 pub mod snowflake_source;
 
 use anyhow::Context;
-use ldrs_arrow::ColumnType;
 use ldrs_core::spawn::Spawned;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -117,7 +117,7 @@ impl SnowflakeConnection {
     }
 
     /// First create the auth LDRS_SF_*, then bind the params as LDRS_SF_PARAM_P*.
-    pub fn env(&self, params: &[(String, Option<ColumnType>)]) -> Vec<(String, OsString)> {
+    pub fn env(&self, params: &[String]) -> Vec<(String, OsString)> {
         self.inherited_sf_env
             .iter()
             .cloned()
@@ -134,7 +134,7 @@ impl SnowflakeConnection {
     pub fn spawn(
         &self,
         args: Vec<String>,
-        params: &[(String, Option<ColumnType>)],
+        params: &[String],
         ambient: Vec<(String, OsString)>,
     ) -> Spawned {
         Spawned {
@@ -149,12 +149,12 @@ impl SnowflakeConnection {
 /// Build the ordered `LDRS_SF_PARAM_P<n>` env pairs for ldrs-sf, one per bound parameter. Names
 /// are zero-padded to the count's width so ldrs-sf's lexical sort of the names matches this
 /// positional order past nine params (`P10` would otherwise sort between `P1` and `P2`).
-fn sf_param_env(params: &[(String, Option<ColumnType>)]) -> Vec<(String, String)> {
+fn sf_param_env(params: &[String]) -> Vec<(String, String)> {
     let width = params.len().to_string().len();
     params
         .iter()
         .enumerate()
-        .map(|(i, (value, _))| {
+        .map(|(i, value)| {
             (
                 format!("LDRS_SF_PARAM_P{:0width$}", i + 1, width = width),
                 value.clone(),
@@ -218,11 +218,11 @@ fn run_capture(spec: Spawned) -> Result<String, anyhow::Error> {
 }
 
 /// Build the ldrs-sf spawn spec for a query. The caller spawns it via `spawn_arrow_source`.
-/// `bind_params` are the parameter values and types, in bind order.
+/// `bind_params` are the parameter values, in bind order.
 pub fn sf_spawned(
     conn: &SnowflakeConnection,
     sql: &str,
-    bind_params: Vec<(String, Option<ColumnType>)>,
+    bind_params: Vec<String>,
     ambient: Vec<(String, OsString)>,
 ) -> Spawned {
     let args = vec!["query".to_string(), "--sql".to_string(), sql.to_string()];
@@ -235,8 +235,7 @@ mod tests {
 
     #[test]
     fn sf_param_env_zero_pads_names() {
-        let params: Vec<(String, Option<ColumnType>)> =
-            (1..=10).map(|i| (format!("v{i}"), None)).collect();
+        let params: Vec<String> = (1..=10).map(|i| format!("v{i}")).collect();
         let env = sf_param_env(&params);
         assert_eq!(env[0].0, "LDRS_SF_PARAM_P01", "first param, zero-padded");
         assert_eq!(env[9].0, "LDRS_SF_PARAM_P10", "tenth param");
@@ -269,7 +268,7 @@ mod tests {
 
     #[test]
     fn managed_env_is_auth_keys_then_params() {
-        let params = vec![("v1".to_string(), None), ("v2".to_string(), None)];
+        let params = vec!["v1".to_string(), "v2".to_string()];
         let env = sf_auth_env("snowflake://acct", Some("KEY"), None)
             .into_iter()
             .chain(sf_param_env(&params))
@@ -363,7 +362,7 @@ mod tests {
             ("LDRS_SF_PEM_KEY".to_string(), "LEGACY".to_string()),
             ("LDRS_SF_PROXY".to_string(), "corp".to_string()),
         ]);
-        let env = conn.env(&[("v1".to_string(), None)]);
+        let env = conn.env(&["v1".to_string()]);
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
 
         assert_eq!(

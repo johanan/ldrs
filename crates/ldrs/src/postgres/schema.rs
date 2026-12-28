@@ -1,5 +1,108 @@
-use ldrs_arrow::{ColumnSchema, TimeUnit};
+use arrow_schema::TimeUnit;
+use ldrs_postgres::ColumnType;
 use tokio_postgres::{Client, Row};
+
+use crate::column_spec::ColumnSpec;
+
+/// A Postgres column's name and SQL type, as read from the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnSchema<'a> {
+    Varchar(&'a str, i32),
+    Text(&'a str),
+    TimestampTz(&'a str, TimeUnit),
+    Timestamp(&'a str, TimeUnit),
+    Uuid(&'a str),
+    Jsonb(&'a str),
+    Numeric(&'a str, i32, i32),
+    Real(&'a str),
+    Double(&'a str),
+    SmallInt(&'a str),
+    Integer(&'a str),
+    BigInt(&'a str),
+    Boolean(&'a str),
+    Date(&'a str),
+    FixedSizeBinary(&'a str, i32),
+    Bytea(&'a str),
+}
+
+impl<'a> ColumnSchema<'a> {
+    pub fn name(&self) -> &'a str {
+        match self {
+            ColumnSchema::Varchar(name, _) => name,
+            ColumnSchema::Text(name) => name,
+            ColumnSchema::TimestampTz(name, _) => name,
+            ColumnSchema::Timestamp(name, _) => name,
+            ColumnSchema::Uuid(name) => name,
+            ColumnSchema::Jsonb(name) => name,
+            ColumnSchema::Numeric(name, _, _) => name,
+            ColumnSchema::Real(name) => name,
+            ColumnSchema::Double(name) => name,
+            ColumnSchema::SmallInt(name) => name,
+            ColumnSchema::Integer(name) => name,
+            ColumnSchema::BigInt(name) => name,
+            ColumnSchema::Boolean(name) => name,
+            ColumnSchema::Date(name) => name,
+            ColumnSchema::FixedSizeBinary(name, _) => name,
+            ColumnSchema::Bytea(name) => name,
+        }
+    }
+}
+
+impl From<&ColumnSchema<'_>> for ColumnType {
+    fn from(col: &ColumnSchema) -> Self {
+        match col {
+            ColumnSchema::Varchar(_, i) => ColumnType::Varchar(*i),
+            ColumnSchema::Text(_) => ColumnType::Text,
+            ColumnSchema::TimestampTz(_, tu) => ColumnType::TimestampTz(*tu),
+            ColumnSchema::Timestamp(_, tu) => ColumnType::Timestamp(*tu),
+            ColumnSchema::Uuid(_) => ColumnType::Uuid,
+            ColumnSchema::Jsonb(_) => ColumnType::Jsonb,
+            ColumnSchema::Numeric(_, p, s) => ColumnType::Numeric(*p, *s),
+            ColumnSchema::Real(_) => ColumnType::Real,
+            ColumnSchema::Double(_) => ColumnType::Double,
+            ColumnSchema::SmallInt(_) => ColumnType::SmallInt,
+            ColumnSchema::Integer(_) => ColumnType::Integer,
+            ColumnSchema::BigInt(_) => ColumnType::BigInt,
+            ColumnSchema::Boolean(_) => ColumnType::Boolean,
+            ColumnSchema::Date(_) => ColumnType::Date,
+            ColumnSchema::FixedSizeBinary(_, size) => ColumnType::FixedSizeBinary(*size),
+            ColumnSchema::Bytea(_) => ColumnType::Bytea,
+        }
+    }
+}
+
+impl<'a> From<&'a ColumnSpec> for ColumnSchema<'a> {
+    fn from(spec: &'a ColumnSpec) -> Self {
+        match spec {
+            ColumnSpec::Varchar { name, length } => ColumnSchema::Varchar(name, *length),
+            ColumnSpec::Text { name } => ColumnSchema::Text(name),
+            ColumnSpec::Numeric {
+                name,
+                precision,
+                scale,
+            } => ColumnSchema::Numeric(name, *precision, *scale),
+            ColumnSpec::Uuid { name } => ColumnSchema::Uuid(name),
+            ColumnSpec::Timestamp { name, time_unit } => {
+                ColumnSchema::Timestamp(name, (*time_unit).into())
+            }
+            ColumnSpec::TimestampTz { name, time_unit } => {
+                ColumnSchema::TimestampTz(name, (*time_unit).into())
+            }
+            ColumnSpec::Boolean { name } => ColumnSchema::Boolean(name),
+            ColumnSpec::Integer { name } => ColumnSchema::Integer(name),
+            ColumnSpec::BigInt { name } => ColumnSchema::BigInt(name),
+            ColumnSpec::SmallInt { name } => ColumnSchema::SmallInt(name),
+            ColumnSpec::Real { name } => ColumnSchema::Real(name),
+            ColumnSpec::Double { name } => ColumnSchema::Double(name),
+            ColumnSpec::Date { name } => ColumnSchema::Date(name),
+            ColumnSpec::Jsonb { name } => ColumnSchema::Jsonb(name),
+            ColumnSpec::FixedSizeBinary { name, size } => {
+                ColumnSchema::FixedSizeBinary(name, *size)
+            }
+            ColumnSpec::Bytea { name } => ColumnSchema::Bytea(name),
+        }
+    }
+}
 
 /// Represents a column in a PostgreSQL table.
 /// uses types defined here https://www.postgresql.org/docs/current/catalog-pg-attribute.html
@@ -14,10 +117,10 @@ pub struct PostgresColumnRaw {
 fn to_time_unit(value: i32) -> Result<TimeUnit, anyhow::Error> {
     // https://www.postgresql.org/docs/17/datatype-datetime.html
     match value {
-        6 => Ok(TimeUnit::Micros),
-        3 => Ok(TimeUnit::Millis),
+        6 => Ok(TimeUnit::Microsecond),
+        3 => Ok(TimeUnit::Millisecond),
         // -1 is the default so microseconds
-        -1 => Ok(TimeUnit::Micros),
+        -1 => Ok(TimeUnit::Microsecond),
         _ => Err(anyhow::anyhow!("Unsupported time unit size: {}", value)),
     }
 }
@@ -165,8 +268,8 @@ mod tests {
             .unwrap();
         assert!(col_schema.len() == 6);
         assert!(col_schema[0] == ColumnSchema::Varchar("name", 100));
-        assert!(col_schema[1] == ColumnSchema::Timestamp("created", TimeUnit::Micros));
-        assert!(col_schema[2] == ColumnSchema::TimestampTz("createdz", TimeUnit::Micros));
+        assert!(col_schema[1] == ColumnSchema::Timestamp("created", TimeUnit::Microsecond));
+        assert!(col_schema[2] == ColumnSchema::TimestampTz("createdz", TimeUnit::Microsecond));
         assert!(col_schema[3] == ColumnSchema::Uuid("unique_id"));
         assert!(col_schema[4] == ColumnSchema::Uuid("nullable_id"));
         assert!(col_schema[5] == ColumnSchema::Boolean("active"));

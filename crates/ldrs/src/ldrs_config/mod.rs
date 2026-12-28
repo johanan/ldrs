@@ -5,14 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal};
 use std::sync::atomic::AtomicBool;
 
+use crate::column_spec::ColumnSpec;
+use arrow_schema::SchemaRef;
 use deadpool_postgres::Pool;
-use futures::future::join_all;
-use ldrs_arrow::ColumnType;
-use ldrs_core::execute::{build_pools, run_task};
-use ldrs_core::phase::{DeltaCommit, DestinationOutcome, PhaseOutput};
-use ldrs_core::plan::{
-    ArrowDest, DeltaDest, DeltaMode, DestSpec, PgDest, PqDest, SourceSpec, Task,
-};
+use ldrs_core::execute::{Task, build_pools, run_task, target_fields};
+use ldrs_core::phase::{Committed, DeltaCommit};
+use ldrs_core::plan::{ArrowDest, DeltaDest, DeltaMode, DestSpec, PgDest, PqDest, SourceSpec};
+use ldrs_core::source::{SrcStream, open_source};
 use ldrs_delta::{MergeConfig, TxnConfig};
 use ldrs_parquet::FileNamer;
 use ldrs_storage::join_into_url;
@@ -22,13 +21,15 @@ use url::Url;
 use crate::error::{RunError, Shutdown};
 use crate::ldrs_env::{ambient_env, starts_with_ignore_ascii_case};
 use crate::register::{register_sf, resolve_registers, run_register};
-use crate::results::{ResultLine, Results};
+use crate::results::{
+    DestLabel, DestinationOutcome, PhaseOutput, ResultColumn, ResultLine, Results, outcome,
+    result_column,
+};
 use crate::{
     delta::{DeltaDestination, DeltaMerge, MergeTxnConfig, TxnMode, delta_target_name},
-    finalize::{FinalizeItem, SfCommand, build_sources, call_finalize, run_sf},
     ldrs_config::{
         config::{
-            LdrsConfig, LdrsDestination, LdrsParsedConfig, LdrsSource, parse_table,
+            ColumnDialect, LdrsConfig, LdrsDestination, LdrsParsedConfig, LdrsSource, parse_table,
             validate_configs,
         },
         field_validation::UnknownKey,
@@ -39,7 +40,7 @@ use crate::{
         setup_handlebars, shouty,
     },
     ldrs_snowflake::{
-        SnowflakeConnection, resolve_conn_creds, resolve_inherited_sf_env, sf_spawned,
+        SnowflakeConnection, columns, resolve_conn_creds, resolve_inherited_sf_env, sf_spawned,
         snowflake_source::SFSource,
     },
     postgres::{
@@ -52,7 +53,7 @@ struct ExecutionEnv<'a> {
     ldrs_env: &'a [(String, String)],
     handlebars: handlebars::Handlebars<'a>,
     handlebars_vars: Vec<(String, String)>,
-    typed_params: Vec<(String, String, Option<ColumnType>)>,
+    params: Vec<(String, String)>,
 }
 
 impl<'a> ExecutionEnv<'a> {
@@ -67,7 +68,7 @@ impl<'a> ExecutionEnv<'a> {
             ldrs_env,
             handlebars,
             handlebars_vars,
-            typed_params: env_params,
+            params: env_params,
         }
     }
 }
@@ -397,7 +398,7 @@ pub async fn execute_configs(
             exec_env.ldrs_env,
             &exec_env.handlebars,
             &exec_env.handlebars_vars,
-            &exec_env.typed_params,
+            &exec_env.params,
             cloud_io_rt,
             &pg_pools,
             results,
@@ -450,53 +451,33 @@ fn verdict(
     }
 }
 
-/// Run every finalize item against its resolved target. Items are independent so they run concurrently and their failures are collected, never short-circuited.
-async fn run_finalize(
-    items: &[FinalizeItem],
-    phase: &PhaseOutput,
-    ldrs_env: &[(String, String)],
-    context: &LdrsExecutionContext<'_>,
-    run_modules: &[String],
-) -> Vec<String> {
-    let ambient = ambient_env();
-    let runs = items.iter().map(|item| {
-        let ambient = ambient.clone();
-        async move {
-            let sources =
-                build_sources(run_modules, item.lua_modules()).map_err(|e| format!("{e:#}"))?;
-            match item {
-                FinalizeItem::Sf(sf) => {
-                    // `target` defaults to the source name; it is both the rendered identity the Lua
-                    // builds on and the connection-lookup key.
-                    let target = sf.target.as_deref().unwrap_or(&phase.name);
-                    let resolved = context
-                        .render_template(target)
-                        .map_err(|e| format!("finalize target render failed: {e:#}"))?;
-                    let dest =
-                        get_dest_url(ldrs_env, &resolved, "SF").map_err(|e| format!("{e:#}"))?;
-                    let (pem_key, pem_file) = resolve_conn_creds(ldrs_env, &dest.0);
-                    let conn = SnowflakeConnection::create_connection(
-                        &dest.1,
-                        pem_key,
-                        pem_file,
-                        resolve_inherited_sf_env(ldrs_env),
-                    )
-                    .map_err(|e| format!("{e:#}"))?;
-                    let commands = call_finalize::<SfCommand>(&sf.lua, phase, context, &sources)
-                        .map_err(|e| format!("{e:#}"))?;
-                    tokio::task::spawn_blocking(move || run_sf(&conn, commands, ambient))
-                        .await
-                        .map_err(|e| format!("finalize task panicked: {e}"))?
-                }
-            }
+fn apply_column_dialects(
+    schema: SchemaRef,
+    dialects: &[ColumnDialect],
+) -> Result<SchemaRef, anyhow::Error> {
+    dialects
+        .iter()
+        .try_fold(schema, |schema, dialect| match dialect {
+            ColumnDialect::Snowflake => columns::source_schema(&schema),
+        })
+}
+
+/// Open the source and apply its column dialects. Settles the source if a dialect fails.
+async fn open_task_source(
+    spec: SourceSpec,
+    dialects: &[ColumnDialect],
+    cloud_io_rt: &tokio::runtime::Handle,
+) -> Result<Option<SrcStream>, anyhow::Error> {
+    let Some(source) = open_source(spec, cloud_io_rt).await? else {
+        return Ok(None);
+    };
+    match apply_column_dialects(source.schema.clone(), dialects) {
+        Ok(schema) => Ok(Some(SrcStream { schema, ..source })),
+        Err(e) => {
+            source.settle().await.ok();
+            Err(e)
         }
-    });
-    // Keep the failures (`Err`); a success is `Ok(())` with nothing to report.
-    join_all(runs)
-        .await
-        .into_iter()
-        .filter_map(Result::err)
-        .collect()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -505,42 +486,63 @@ pub async fn execute_task(
     ldrs_env: &[(String, String)],
     handlebars: &handlebars::Handlebars<'_>,
     handlebars_vars: &[(String, String)],
-    env_params: &[(String, String, Option<ColumnType>)],
+    env_params: &[(String, String)],
     cloud_io_rt: &tokio::runtime::Handle,
     pg_pools: &HashMap<String, Pool>,
     results: &Results,
     cancel: &AtomicBool,
 ) -> Result<Option<u64>, RunError> {
     let name = task.src.name().to_string();
-    let finalize_items = task.finalize;
-    let lua_modules = task.lua_modules;
+    let column_dialects = task.src.column_dialects();
     let context = LdrsExecutionContext::try_new(&name, &handlebars, &handlebars_vars)?;
     let source = resolve_source(task.src, &context, env_params, ldrs_env)?;
     // Before the load, so a bad connection fails with nothing committed.
     let registers = resolve_registers(&task.dests, &context, ldrs_env)?;
-    let dests = task
+    let (dests, labels): (Vec<DestSpec>, Vec<DestLabel>) = task
         .dests
         .into_iter()
         .map(|dest| resolve_dest(dest, &context, ldrs_env))
-        .collect::<Result<Vec<_>, _>>()?;
-    let task = Task {
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
+    let Some(source) = open_task_source(source, &column_dialects, cloud_io_rt).await? else {
+        warn!(
+            "No schema found, most likely the load failed or no Arrow Record Batches were produced."
+        );
+        return Ok(None);
+    };
+    let targets = dests
+        .iter()
+        .map(|dest| target_fields(dest, &source.schema))
+        .collect::<Result<Vec<_>, _>>();
+    let columns: Vec<Vec<ResultColumn>> = match targets {
+        Ok(targets) => targets
+            .iter()
+            .map(|fields| fields.iter().map(result_column).collect())
+            .collect(),
+        Err(e) => {
+            source.settle().await.ok();
+            return Err(e.into());
+        }
+    };
+    let task = Task::resolve(source, dests).await?;
+    let (rows, sink_results) = run_task(cloud_io_rt, pg_pools, task, cancel).await?;
+    let destinations: Vec<DestinationOutcome> = labels
+        .into_iter()
+        .zip(columns)
+        .zip(sink_results)
+        .map(|((label, columns), result)| outcome(label, columns, result))
+        .collect();
+    let phase = PhaseOutput {
         name,
-        source,
-        dests,
+        success: destinations.iter().all(|d| d.result.is_ok()),
+        rows,
+        destinations,
     };
 
-    let phase = match run_task(cloud_io_rt, pg_pools, task, cancel).await? {
-        Some(phase) => phase,
-        None => return Ok(None),
-    };
-    debug!("finalize phase output: {:?}", phase);
     for outcome in &phase.destinations {
-        match outcome {
-            DestinationOutcome::Delta {
-                target,
-                result: Ok(commit),
-                ..
-            } => match commit {
+        match (&outcome.label, &outcome.result) {
+            (DestLabel::Delta { target, .. }, Ok(Committed::Delta(commit))) => match commit {
                 DeltaCommit::Overwrite => info!(target = %target, "delta overwrite committed"),
                 DeltaCommit::Merge {
                     skipped: true,
@@ -564,28 +566,22 @@ pub async fn execute_task(
                     "delta merge committed"
                 ),
             },
-            DestinationOutcome::Parquet {
-                target,
-                result: Ok(files),
-                ..
-            } => info!(
+            (DestLabel::Parquet { target, .. }, Ok(Committed::Parquet(files))) => info!(
                 target = %target,
                 files = files.len(),
                 size_bytes = files.iter().map(|f| f.size_bytes).sum::<u64>(),
                 "parquet write committed"
             ),
-            DestinationOutcome::Pg {
-                target,
-                result: Ok(()),
-                ..
-            } => info!(target = %target, "postgres load committed"),
+            (DestLabel::Pg { target }, Ok(Committed::Pg)) => {
+                info!(target = %target, "postgres load committed")
+            }
             _ => {}
         }
     }
     let load_failures: Vec<String> = phase
         .destinations
         .iter()
-        .filter_map(|d| d.status().err().cloned())
+        .filter_map(|d| d.result.as_ref().err().cloned())
         .collect();
     for f in &load_failures {
         error!(phase = "load", "{f}");
@@ -599,21 +595,6 @@ pub async fn execute_task(
         error!(phase = "register", "{f}");
     }
 
-    let finalize_failures =
-        run_finalize(&finalize_items, &phase, ldrs_env, &context, &lua_modules).await;
-    for f in &finalize_failures {
-        error!(phase = "finalize", "{f}");
-    }
-    if !finalize_failures.is_empty() {
-        results_failures.extend(
-            results
-                .write(ResultLine::Finalize {
-                    name: &phase.name,
-                    errors: &finalize_failures,
-                })
-                .err(),
-        );
-    }
     for f in &results_failures {
         error!(phase = "results", "{f:#}");
     }
@@ -624,14 +605,11 @@ pub async fn execute_task(
     if !register_failures.is_empty() {
         summary.push(format!("{} register", register_failures.len()));
     }
-    if !finalize_failures.is_empty() {
-        summary.push(format!("{} finalize", finalize_failures.len()));
-    }
     if !results_failures.is_empty() {
         summary.push(format!("{} results", results_failures.len()));
     }
     // A destination that committed is data a retry would re-apply, so it decides the exit code.
-    let committed = phase.destinations.iter().any(|d| d.succeeded());
+    let committed = phase.destinations.iter().any(|d| d.result.is_ok());
     match (summary.is_empty(), committed) {
         (true, _) => Ok(Some(phase.rows)),
         (false, true) => Err(RunError::Partial(format!(
@@ -652,7 +630,7 @@ pub async fn execute_task(
 fn resolve_source(
     src: LdrsSource,
     context: &LdrsExecutionContext<'_>,
-    env_params: &[(String, String, Option<ColumnType>)],
+    env_params: &[(String, String)],
     ldrs_env: &[(String, String)],
 ) -> Result<SourceSpec, anyhow::Error> {
     match src {
@@ -721,13 +699,13 @@ fn resolve_source(
     }
 }
 
-/// Resolve a destination DTO into its plan spec: render templates, resolve `LDRS_*` env, and expand
-/// the PG strategy into command sequences.
+/// Resolve a destination DTO into its plan spec and its label: render templates, resolve `LDRS_*`
+/// env, and expand the PG strategy into command sequences.
 fn resolve_dest(
     dest: LdrsDestination,
     context: &LdrsExecutionContext<'_>,
     ldrs_env: &[(String, String)],
-) -> Result<DestSpec, anyhow::Error> {
+) -> Result<(DestSpec, DestLabel), anyhow::Error> {
     match dest {
         LdrsDestination::Pg(pg_dest) => {
             let resolved_target =
@@ -771,16 +749,23 @@ fn resolve_dest(
                 .map(|c| resolve_command(c, &pg_ctx, ldrs_env, &resolved_target))
                 .collect::<Result<Vec<_>, _>>()?;
             let load_table = pg_ctx.render_template(&load_table_tmpl)?;
-            Ok(DestSpec::Pg(PgDest {
+            let spec = DestSpec::Pg(PgDest {
                 conn_url: pg_url,
                 role,
                 prepare,
                 load_table,
                 publish,
-                target: resolved_target,
                 connections: pg_dest.get_connections(),
-                columns: pg_dest.get_columns(),
-            }))
+                columns: pg_dest
+                    .get_columns()
+                    .iter()
+                    .map(ColumnSpec::to_arrow_field)
+                    .collect(),
+            });
+            let label = DestLabel::Pg {
+                target: resolved_target,
+            };
+            Ok((spec, label))
         }
         LdrsDestination::Pq(parq) => {
             let resolved_target =
@@ -790,22 +775,33 @@ fn resolve_dest(
             let mut namer_hb = handlebars::Handlebars::new();
             setup_handlebars(&mut namer_hb);
             let namer = build_index_namer(namer_hb, &dest_ctx.context, &parq.filename);
-            Ok(DestSpec::Pq(PqDest {
+            let spec = DestSpec::Pq(PqDest {
                 url: dest_value.1.clone(),
                 namer,
                 bloom_filters: parq.bloom_filters,
                 max_rows: parq.max_rows,
                 max_bytes: parq.max_bytes,
-                columns: parq.columns,
+                columns: parq
+                    .columns
+                    .iter()
+                    .map(ColumnSpec::to_arrow_field)
+                    .collect(),
+            });
+            let label = DestLabel::Parquet {
                 target: resolved_target,
-            }))
+                url: dest_value.1.clone(),
+            };
+            Ok((spec, label))
         }
         LdrsDestination::Delta(delta_dest) => {
             let resolved_target = context.render_template(delta_target_name(&delta_dest))?;
             let columns = match &delta_dest {
-                DeltaDestination::Overwrite(c) => c.columns.clone(),
-                DeltaDestination::Merge(m) => m.common.columns.clone(),
-            };
+                DeltaDestination::Overwrite(c) => &c.columns,
+                DeltaDestination::Merge(m) => &m.common.columns,
+            }
+            .iter()
+            .map(ColumnSpec::to_arrow_field)
+            .collect();
             let truncate_timestamps = match &delta_dest {
                 DeltaDestination::Overwrite(c) => c.truncate_timestamps,
                 DeltaDestination::Merge(m) => m.common.truncate_timestamps,
@@ -850,14 +846,18 @@ fn resolve_dest(
                     })
                 }
             };
-            Ok(DestSpec::Delta(DeltaDest {
+            let label = DestLabel::Delta {
+                target: resolved_target,
+                url: table_path.clone(),
+            };
+            let spec = DestSpec::Delta(DeltaDest {
                 table_path,
                 mode,
                 columns,
-                target: resolved_target,
                 truncate_timestamps,
                 engine_info: crate::ENGINE_INFO.to_string(),
-            }))
+            });
+            Ok((spec, label))
         }
         LdrsDestination::Arrow(arrow_dest) => {
             if io::stdout().is_terminal() {
@@ -866,9 +866,14 @@ fn resolve_dest(
                      Please redirect the output to a file or pipe it to another command."
                 ));
             }
-            Ok(DestSpec::Arrow(ArrowDest {
-                columns: arrow_dest.columns,
-            }))
+            let spec = DestSpec::Arrow(ArrowDest {
+                columns: arrow_dest
+                    .columns
+                    .iter()
+                    .map(ColumnSpec::to_arrow_field)
+                    .collect(),
+            });
+            Ok((spec, DestLabel::Arrow))
         }
     }
 }
@@ -894,9 +899,44 @@ fn build_index_namer(
 #[cfg(test)]
 mod tests {
 
-    use ldrs_arrow::{ColumnType, TimeUnit};
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Schema};
+    use ldrs_arrow::ScaledInt;
 
     use super::*;
+
+    fn sf_fixed_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("amount", DataType::Int64, true).with_metadata(
+                [
+                    ("logicalType", "FIXED"),
+                    ("precision", "12"),
+                    ("scale", "5"),
+                ]
+                .into_iter()
+                .collect::<arrow_schema::Metadata>(),
+            ),
+        ]))
+    }
+
+    #[test]
+    fn no_column_dialects_leave_the_schema_unchanged() {
+        let schema = sf_fixed_schema();
+        assert_eq!(apply_column_dialects(schema.clone(), &[]).unwrap(), schema);
+    }
+
+    #[test]
+    fn a_snowflake_dialect_annotates_the_schema() {
+        let schema = apply_column_dialects(sf_fixed_schema(), &[ColumnDialect::Snowflake]).unwrap();
+        assert_eq!(
+            schema.field(0).try_extension_type::<ScaledInt>().unwrap(),
+            ScaledInt {
+                precision: 12,
+                scale: 5
+            }
+        );
+    }
 
     #[test]
     fn index_namer_renders_padded_distinct_names() {
@@ -992,32 +1032,23 @@ mod tests {
         ];
         let params = collect_params(&simple_env);
         assert_eq!(params.len(), 2);
-        assert_eq!(params[0], ("P1".to_string(), "value1".to_string(), None));
+        assert_eq!(params[0], ("P1".to_string(), "value1".to_string()));
 
         let with_type = vec![
             ("LDRS_PARAM_P1_UUID".to_string(), "value1".to_string()),
             (
-                "LDRS_PARAM_P2_TIMESTAMP".to_string(),
+                "LDRS_PARAM_P2_TIMESTAMPTZ".to_string(),
                 "2023-01-01T00:00:00Z".to_string(),
             ),
         ];
         let params = collect_params(&with_type);
-        assert_eq!(params.len(), 2);
         assert_eq!(
-            params[0],
-            (
-                "P1".to_string(),
-                "value1".to_string(),
-                Some(ColumnType::Uuid)
-            )
-        );
-        assert_eq!(
-            params[1],
-            (
-                "P2".to_string(),
-                "2023-01-01T00:00:00Z".to_string(),
-                Some(ColumnType::Timestamp(TimeUnit::Micros))
-            )
+            params,
+            vec![
+                ("P1".to_string(), "value1".to_string()),
+                ("P2".to_string(), "2023-01-01T00:00:00Z".to_string()),
+            ],
+            "type suffixes are stripped from the key"
         );
     }
 }

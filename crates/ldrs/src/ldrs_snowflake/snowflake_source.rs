@@ -1,9 +1,9 @@
 use anyhow::Context;
-use ldrs_arrow::ColumnType;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
+use crate::ldrs_config::config::ColumnDialect;
 use crate::ldrs_env::{get_env_values_by_keys, get_params_for_stmt_with_default};
 
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -12,14 +12,24 @@ pub struct SFQuery {
     pub name: String,
     #[serde(default)]
     #[schemars(
-        description = "Names of the `LDRS_PARAM_<NAME>` env vars to bind into `sql`. Each entry names a distinct env var. Binding is positional in the order of this array. Snowflake's driver uses `?` as the placeholder; this is part of the binding contract, not ldrs's surface. Optional per-position type coercion via the `LDRS_PARAM_<NAME>_<TYPE>` env-var suffix."
+        description = "Names of the `LDRS_PARAM_<NAME>` env vars to bind into `sql`. Each entry names a distinct env var. Binding is positional in the order of this array. Snowflake's driver uses `?` as the placeholder; this is part of the binding contract, not ldrs's surface."
     )]
     pub param_keys: Option<Vec<String>>,
+    #[serde(default)]
+    #[schemars(
+        description = "Column metadata dialects read into ldrs types, in order. Defaults to `[snowflake]`."
+    )]
+    pub column_dialect: Option<Vec<ColumnDialect>>,
 }
 
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SFTable {
     pub name: String,
+    #[serde(default)]
+    #[schemars(
+        description = "Column metadata dialects read into ldrs types, in order. Defaults to `[snowflake]`."
+    )]
+    pub column_dialect: Option<Vec<ColumnDialect>>,
 }
 
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -42,6 +52,13 @@ impl SFSource {
         }
     }
 
+    pub fn column_dialect(&self) -> Option<Vec<ColumnDialect>> {
+        match self {
+            SFSource::Query(query) => query.column_dialect.clone(),
+            SFSource::Table(table) => table.column_dialect.clone(),
+        }
+    }
+
     pub fn get_param_keys(&self) -> Option<&Vec<String>> {
         match self {
             SFSource::Query(query) => query.param_keys.as_ref(),
@@ -52,8 +69,8 @@ impl SFSource {
     pub fn try_get_env_params(
         &self,
         name: &str,
-        env_params: &[(String, String, Option<ColumnType>)],
-    ) -> Result<Vec<(String, Option<ColumnType>)>, anyhow::Error> {
+        env_params: &[(String, String)],
+    ) -> Result<Vec<String>, anyhow::Error> {
         match self {
             SFSource::Query(query) => match query.param_keys.as_ref() {
                 None => Ok(get_params_for_stmt_with_default(Some(name), &env_params)),
@@ -82,6 +99,11 @@ pub fn from_serde_yaml(yaml: &Value, tag: Option<&str>) -> Result<SFSource, anyh
         .map(Vec::<String>::deserialize)
         .transpose()
         .context("'param_keys' must be a list of env var names")?;
+    let column_dialect = yaml
+        .get("column_dialect")
+        .map(Vec::<ColumnDialect>::deserialize)
+        .transpose()
+        .context("'column_dialect' must be a list of dialects")?;
 
     match (name, sql) {
         (Some(name), Some(sql)) => {
@@ -91,6 +113,7 @@ pub fn from_serde_yaml(yaml: &Value, tag: Option<&str>) -> Result<SFSource, anyh
                     sql: sql.to_string(),
                     name: name.to_string(),
                     param_keys,
+                    column_dialect,
                 })),
                 Some("sf.table") => Err(anyhow::Error::msg("Tag 'sf.table' but sql is present")),
                 Some(_) => Err(anyhow::Error::msg("Invalid tag")),
@@ -101,6 +124,7 @@ pub fn from_serde_yaml(yaml: &Value, tag: Option<&str>) -> Result<SFSource, anyh
             match tag {
                 Some("sf.table") | Some("sf") | None => Ok(SFSource::Table(SFTable {
                     name: name.to_string(),
+                    column_dialect,
                 })),
                 Some("sf.query") => Err(anyhow::Error::msg("Tag 'sf.query' but sql is missing")),
                 Some(_) => Err(anyhow::Error::msg("Invalid tag")),
@@ -126,6 +150,7 @@ name: my_table
         let table: SFSource = serde_yaml::from_str(table_yaml).unwrap();
         let table_struct = SFSource::Table(SFTable {
             name: "my_table".to_string(),
+            column_dialect: None,
         });
         assert_eq!(table, table_struct);
 
@@ -140,6 +165,7 @@ name: recent_users
             sql: "SELECT * FROM users WHERE created_at > '2024-01-01'".to_string(),
             name: "recent_users".to_string(),
             param_keys: None,
+            column_dialect: None,
         });
         assert_eq!(query, query_struct);
     }
@@ -156,6 +182,7 @@ name: my_table
 
         let table_struct = SFSource::Table(SFTable {
             name: "my_table".to_string(),
+            column_dialect: None,
         });
         assert_eq!(table, table_struct);
         assert_eq!(table_infer, table_struct);
@@ -173,6 +200,7 @@ name: recent_users
             sql: "SELECT * FROM users WHERE created_at > '2024-01-01'".to_string(),
             name: "recent_users".to_string(),
             param_keys: None,
+            column_dialect: None,
         });
         assert_eq!(query, query_struct);
         assert_eq!(query_infer, query_struct);
@@ -181,31 +209,30 @@ name: recent_users
     #[test]
     fn test_try_get_env_params() {
         let default_env_params = vec![
-            ("USER".to_string(), "user1".to_string(), None),
-            ("CREATED".to_string(), "created1".to_string(), None),
-            (
-                "OTHER_QUERY_USER".to_string(),
-                "other_user".to_string(),
-                None,
-            ),
+            ("USER".to_string(), "user1".to_string()),
+            ("CREATED".to_string(), "created1".to_string()),
+            ("OTHER_QUERY_USER".to_string(), "other_user".to_string()),
         ];
 
         let sf_none = SFSource::Query(SFQuery {
             sql: "SELECT * FROM users WHERE user_id = ? and created_at > ?".to_string(),
             name: "RECENT_USERS".to_string(),
             param_keys: None,
+            column_dialect: None,
         });
 
         let sf_user_key = SFSource::Query(SFQuery {
             sql: "SELECT * FROM users WHERE user_id = ?".to_string(),
             name: "RECENT_USERS".to_string(),
             param_keys: Some(vec!["USER".to_string()]),
+            column_dialect: None,
         });
 
         let sf_other_user_key = SFSource::Query(SFQuery {
             sql: "SELECT * FROM users WHERE user_id = ?".to_string(),
             name: "RECENT_USERS".to_string(),
             param_keys: Some(vec!["OTHER_QUERY_USER".to_string()]),
+            column_dialect: None,
         });
 
         let name = "RECENT_USERS".to_string();
@@ -213,56 +240,41 @@ name: recent_users
         let params = sf_none
             .try_get_env_params(&name, &default_env_params)
             .unwrap();
-        assert_eq!(
-            params,
-            vec![("user1".to_string(), None), ("created1".to_string(), None),]
-        );
+        assert_eq!(params, vec!["user1".to_string(), "created1".to_string()]);
 
         // specific keys match
         let params = sf_user_key
             .try_get_env_params(&name, &default_env_params)
             .unwrap();
-        assert_eq!(params, vec![("user1".to_string(), None),]);
+        assert_eq!(params, vec!["user1".to_string()]);
 
         // target other keys
         let params = sf_other_user_key
             .try_get_env_params(&name, &default_env_params)
             .unwrap();
-        assert_eq!(params, vec![("other_user".to_string(), None),]);
+        assert_eq!(params, vec!["other_user".to_string()]);
 
         let env_params = vec![
-            (
-                "RECENT_USERS_USER".to_string(),
-                "user_recent".to_string(),
-                None,
-            ),
+            ("RECENT_USERS_USER".to_string(), "user_recent".to_string()),
             (
                 "RECENT_USERS_CREATED".to_string(),
                 "created_recent".to_string(),
-                None,
             ),
-            (
-                "OTHER_QUERY_USER".to_string(),
-                "other_user".to_string(),
-                None,
-            ),
+            ("OTHER_QUERY_USER".to_string(), "other_user".to_string()),
         ];
 
         // now match based on named keys
         let params = sf_none.try_get_env_params(&name, &env_params).unwrap();
         assert_eq!(
             params,
-            vec![
-                ("user_recent".to_string(), None),
-                ("created_recent".to_string(), None)
-            ]
+            vec!["user_recent".to_string(), "created_recent".to_string()]
         );
 
         // target other keys
         let params = sf_other_user_key
             .try_get_env_params(&name, &env_params)
             .unwrap();
-        assert_eq!(params, vec![("other_user".to_string(), None),]);
+        assert_eq!(params, vec!["other_user".to_string()]);
 
         // should fail with specific key of USER as the wanted and found are different
         let params = sf_user_key.try_get_env_params(&name, &env_params);
