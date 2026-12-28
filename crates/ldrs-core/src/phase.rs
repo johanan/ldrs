@@ -1,6 +1,5 @@
-//! Per-destination outcome of a completed load phase, assembled by the executor.
+//! What each sink produced when the executor finished it.
 
-use ldrs_arrow::ColumnSpec;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -30,58 +29,12 @@ pub struct FileWritten {
     pub size_bytes: u64,
 }
 
-/// One destination's identity and its outcome (`result`). `target` is the resolved logical name,
-/// `columns` the post-cast schema that landed. URL-backed variants carry `url`; Parquet also
-/// lists each file it wrote in `result`.
+/// What a sink committed on finish.
 #[derive(Debug, Serialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum DestinationOutcome {
-    Pg {
-        target: String,
-        columns: Vec<ColumnSpec>,
-        result: Result<(), String>,
-    },
-    Delta {
-        target: String,
-        url: String,
-        columns: Vec<ColumnSpec>,
-        result: Result<DeltaCommit, String>,
-    },
-    Parquet {
-        target: String,
-        url: String,
-        columns: Vec<ColumnSpec>,
-        result: Result<Vec<FileWritten>, String>,
-    },
-    /// Stdout. Terminal, so it has nothing to commit and no failure to report.
+#[serde(untagged)]
+pub enum Committed {
+    Pg,
+    Parquet(Vec<FileWritten>),
+    Delta(DeltaCommit),
     Arrow,
-}
-
-impl DestinationOutcome {
-    /// The outcome with the success payload mapped out
-    pub fn status(&self) -> Result<(), &String> {
-        match self {
-            DestinationOutcome::Pg { result, .. } => result.as_ref().map(|_| ()),
-            DestinationOutcome::Delta { result, .. } => result.as_ref().map(|_| ()),
-            DestinationOutcome::Parquet { result, .. } => result.as_ref().map(|_| ()),
-            DestinationOutcome::Arrow => Ok(()),
-        }
-    }
-
-    /// Whether this destination committed.
-    pub fn succeeded(&self) -> bool {
-        self.status().is_ok()
-    }
-}
-
-/// What a completed load phase produced. `rows` is the total streamed; `success` is true when
-/// every destination committed.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct PhaseOutput {
-    pub name: String,
-    /// Source file paths, or `None` for a stream source (SF, stdin).
-    pub source_files: Option<Vec<String>>,
-    pub success: bool,
-    pub rows: u64,
-    pub destinations: Vec<DestinationOutcome>,
 }

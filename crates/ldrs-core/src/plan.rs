@@ -8,20 +8,12 @@
 use std::num::NonZeroU16;
 
 use arrow::ffi_stream::RecordBatchStreamReader;
-use ldrs_arrow::ColumnSpec;
+use arrow_schema::Field;
 use ldrs_delta::MergeConfig;
 use ldrs_parquet::FileNamer;
 use ldrs_postgres::Command;
 
 use crate::spawn::Spawned;
-
-/// One source streamed into one or more destinations. `name` is the task identity carried into
-/// `PhaseOutput`.
-pub struct Task {
-    pub name: String,
-    pub source: SourceSpec,
-    pub dests: Vec<DestSpec>,
-}
 
 /// A resolved source. Core opens it and produces the batch stream and schema.
 pub enum SourceSpec {
@@ -34,8 +26,8 @@ pub enum SourceSpec {
     ArrowStream(RecordBatchStreamReader),
 }
 
-/// A resolved destination. `columns` is the declared column set; the schema-derived target columns
-/// and the cast are computed by the executor once the source schema is known.
+/// A resolved destination. `columns` is the declared field overrides; the schema-derived target
+/// fields and the cast are computed by the executor once the source schema is known.
 pub enum DestSpec {
     Pg(PgDest),
     Delta(DeltaDest),
@@ -44,8 +36,8 @@ pub enum DestSpec {
 }
 
 impl DestSpec {
-    /// The destination's declared column specs.
-    pub fn columns(&self) -> &[ColumnSpec] {
+    /// The destination's declared field overrides.
+    pub fn columns(&self) -> &[Field] {
         match self {
             DestSpec::Pg(pg) => &pg.columns,
             DestSpec::Delta(delta) => &delta.columns,
@@ -64,8 +56,7 @@ pub struct PgDest {
     pub prepare: Vec<Command>,
     pub load_table: String,
     pub publish: Vec<Command>,
-    pub target: String,
-    pub columns: Vec<ColumnSpec>,
+    pub columns: Vec<Field>,
     pub connections: NonZeroU16,
 }
 
@@ -73,8 +64,7 @@ pub struct PgDest {
 pub struct DeltaDest {
     pub table_path: String,
     pub mode: DeltaMode,
-    pub columns: Vec<ColumnSpec>,
-    pub target: String,
+    pub columns: Vec<Field>,
     pub truncate_timestamps: bool,
     /// How the caller names itself in `commitInfo.engineInfo`, e.g. `ldrs/<version>`.
     pub engine_info: String,
@@ -96,11 +86,10 @@ pub struct PqDest {
     pub bloom_filters: Vec<Vec<String>>,
     pub max_rows: Option<usize>,
     pub max_bytes: Option<usize>,
-    pub columns: Vec<ColumnSpec>,
-    pub target: String,
+    pub columns: Vec<Field>,
 }
 
 /// A resolved Arrow-IPC-to-stdout destination.
 pub struct ArrowDest {
-    pub columns: Vec<ColumnSpec>,
+    pub columns: Vec<Field>,
 }

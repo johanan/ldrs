@@ -1,19 +1,18 @@
 use std::io::{BufWriter, Stdout, Write};
 use std::pin::pin;
 
-use anyhow::Context;
 use arrow::ipc::writer::StreamWriter;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use futures::{StreamExt, TryStream, TryStreamExt, future::join_all};
-use ldrs_arrow::{ArrowColumnTransformStrategy, ColumnSpec, transform_batch};
+use ldrs_arrow::{ArrowColumnTransformStrategy, transform_batch};
 use ldrs_delta::{DeltaMergeSink, DeltaOverwriteSink};
 use ldrs_parquet::ParquetSink;
 use ldrs_postgres::PgSink;
 use ldrs_storage::join_into_url;
 use tracing::warn;
 
-use crate::phase::{DeltaCommit, DestinationOutcome, FileWritten};
+use crate::phase::{Committed, DeltaCommit, FileWritten};
 
 /// Streams Arrow record batches to `writer` as an Arrow IPC stream.
 pub struct ArrowStdoutSink<W: Write = Stdout> {
@@ -50,12 +49,12 @@ impl<W: Write> ArrowStdoutSink<W> {
 /// a `Vec<Sink>` through one loop. `write_batch` is the only operation that is
 /// uniform across destinations; construction, finish, and abort differ per
 /// destination and live in their own match arms (in orchestration, where the
-/// transaction/command context is in scope). Each outcome-producing variant carries its columns and target
+/// transaction/command context is in scope). Parquet carries its base url to qualify written files.
 pub enum Sink {
-    Pg(PgSink, (Vec<ColumnSpec>, String)),
-    Pq(ParquetSink, (Vec<ColumnSpec>, String, String)),
-    DeltaOverwrite(DeltaOverwriteSink, (Vec<ColumnSpec>, String, String)),
-    DeltaMerge(DeltaMergeSink, (Vec<ColumnSpec>, String, String)),
+    Pg(PgSink),
+    Pq(ParquetSink, String),
+    DeltaOverwrite(DeltaOverwriteSink),
+    DeltaMerge(DeltaMergeSink),
     Arrow(ArrowStdoutSink),
 }
 
@@ -64,10 +63,10 @@ impl Sink {
     /// `write_batch`. The only method shared across every variant.
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), anyhow::Error> {
         match self {
-            Sink::Pg(s, _) => s.write_batch(batch).await,
+            Sink::Pg(s) => s.write_batch(batch).await,
             Sink::Pq(s, _) => s.write_batch(batch).await,
-            Sink::DeltaOverwrite(s, _) => s.write_batch(batch).await,
-            Sink::DeltaMerge(s, _) => s.write_batch(batch).await,
+            Sink::DeltaOverwrite(s) => s.write_batch(batch).await,
+            Sink::DeltaMerge(s) => s.write_batch(batch).await,
             Sink::Arrow(s) => s.write_batch(batch),
         }
     }
@@ -144,102 +143,57 @@ where
     Ok(total_rows)
 }
 
-/// Finish every sink after a successful stream, recording each one's outcome. Sinks finish
-/// concurrently; each commit is independent, so one failure does not stop the others.
-pub async fn finish_all(
-    sinks: Vec<Sink>,
-    rows: u64,
-) -> Result<Vec<DestinationOutcome>, anyhow::Error> {
-    let destinations: Vec<DestinationOutcome> = join_all(sinks.into_iter().map(|sink| {
-        async move {
-            match sink {
-                Sink::Pg(pg, (columns, target)) => {
-                    let result = pg
-                        .commit()
-                        .await
-                        .with_context(|| format!("postgres load to {target} failed"))
-                        .map_err(|e| format!("{e:#}"));
-                    DestinationOutcome::Pg {
-                        target,
-                        columns,
-                        result,
-                    }
+/// Finish every sink after a successful stream, returning each one's result in sink order. Sinks
+/// finish concurrently; each commit is independent, so one failure does not stop the others.
+pub async fn finish_all(sinks: Vec<Sink>, rows: u64) -> Vec<Result<Committed, anyhow::Error>> {
+    join_all(sinks.into_iter().map(|sink| async move {
+        match sink {
+            Sink::Pg(pg) => pg.commit().await.map(|_| Committed::Pg),
+            Sink::Pq(s, base_url) => {
+                // An empty load still writes, so a stale file cannot outlive a successful run.
+                let written = match rows {
+                    0 => s.finish_empty().await,
+                    _ => s.finish().await,
+                };
+                written.map(|metas| {
+                    Committed::Parquet(
+                        metas
+                            .into_iter()
+                            .map(|(name, md, size)| FileWritten {
+                                full_url: qualify_file(&base_url, &name),
+                                path: name,
+                                rows: md.file_metadata().num_rows().max(0) as u64,
+                                size_bytes: size,
+                            })
+                            .collect(),
+                    )
+                })
+            }
+            Sink::DeltaOverwrite(s) => s
+                .finish()
+                .await
+                .map(|_| Committed::Delta(DeltaCommit::Overwrite)),
+            Sink::DeltaMerge(s) => s.finish().await.map(|st| {
+                Committed::Delta(DeltaCommit::Merge {
+                    skipped: st.skipped,
+                    skipped_version: st.skipped_version,
+                    source_rows: st.source_rows as u64,
+                    matched_rows: st.matched_rows as u64,
+                    inserted_rows: st.inserted_rows as u64,
+                    files_scanned: st.files_scanned as u64,
+                    files_written: st.files_written as u64,
+                })
+            }),
+            // a finish error (e.g. closed pipe) is logged, not fatal
+            Sink::Arrow(s) => {
+                if let Err(e) = s.finish() {
+                    warn!("arrow sink finish failed: {e}");
                 }
-                Sink::Pq(s, (columns, target, base_url)) => {
-                    // An empty load still writes, so a stale file cannot outlive a successful run.
-                    let written = match rows {
-                        0 => s.finish_empty().await,
-                        _ => s.finish().await,
-                    };
-                    let result = written
-                        .map(|metas| {
-                            metas
-                                .into_iter()
-                                .map(|(name, md, size)| FileWritten {
-                                    full_url: qualify_file(&base_url, &name),
-                                    path: name,
-                                    rows: md.file_metadata().num_rows().max(0) as u64,
-                                    size_bytes: size,
-                                })
-                                .collect()
-                        })
-                        .with_context(|| format!("parquet write to {base_url} failed"))
-                        .map_err(|e| format!("{e:#}"));
-                    DestinationOutcome::Parquet {
-                        target,
-                        url: base_url,
-                        columns,
-                        result,
-                    }
-                }
-                Sink::DeltaOverwrite(s, (columns, target, url)) => {
-                    let result = s
-                        .finish()
-                        .await
-                        .map(|_| DeltaCommit::Overwrite)
-                        .with_context(|| format!("delta overwrite at {url} failed"))
-                        .map_err(|e| format!("{e:#}"));
-                    DestinationOutcome::Delta {
-                        target,
-                        url,
-                        columns,
-                        result,
-                    }
-                }
-                Sink::DeltaMerge(s, (columns, target, url)) => {
-                    let result = s
-                        .finish()
-                        .await
-                        .map(|st| DeltaCommit::Merge {
-                            skipped: st.skipped,
-                            skipped_version: st.skipped_version,
-                            source_rows: st.source_rows as u64,
-                            matched_rows: st.matched_rows as u64,
-                            inserted_rows: st.inserted_rows as u64,
-                            files_scanned: st.files_scanned as u64,
-                            files_written: st.files_written as u64,
-                        })
-                        .with_context(|| format!("delta merge at {url} failed"))
-                        .map_err(|e| format!("{e:#}"));
-                    DestinationOutcome::Delta {
-                        target,
-                        url,
-                        columns,
-                        result,
-                    }
-                }
-                // a finish error (e.g. closed pipe) is logged, not fatal
-                Sink::Arrow(s) => {
-                    if let Err(e) = s.finish() {
-                        warn!("arrow sink finish failed: {e}");
-                    }
-                    DestinationOutcome::Arrow
-                }
+                Ok(Committed::Arrow)
             }
         }
     }))
-    .await;
-    Ok(destinations)
+    .await
 }
 
 /// Fully qualify a written file under its destination base. Non-fatal: the file is already
@@ -260,10 +214,10 @@ fn qualify_file(base_url: &str, name: &str) -> String {
 pub async fn abort_all(sinks: Vec<Sink>) {
     for sink in sinks {
         match sink {
-            Sink::Pg(pg, _) => pg.rollback().await,
+            Sink::Pg(pg) => pg.rollback().await,
             Sink::Pq(s, _) => s.abort().await,
-            Sink::DeltaOverwrite(s, _) => s.abort().await,
-            Sink::DeltaMerge(s, _) => s.abort().await,
+            Sink::DeltaOverwrite(s) => s.abort().await,
+            Sink::DeltaMerge(s) => s.abort().await,
             Sink::Arrow(s) => s.abort(),
         }
     }
