@@ -2,35 +2,34 @@ use std::pin::Pin;
 
 use anyhow::Context;
 use arrow_array::RecordBatch;
+use arrow_schema::Field;
 use deadpool_postgres::Object;
 use futures::future::{join_all, try_join_all};
-use ldrs_arrow::{ColumnSpec, TypedColumnAccessor};
+use ldrs_arrow::TypedColumnAccessor;
 use tokio_postgres::Client;
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
 
+use crate::columns::{ColumnType, column_type, pg_type};
+use crate::execute_insert_select;
 use crate::extracted_values::{ColumnConverter, ExtractedValue};
 use crate::postgres_execution::{
     execute_create_table, execute_create_unlogged_table, execute_merge, execute_prepared_stmt,
     execute_sql,
 };
-use crate::{execute_insert_select, map_colspec_to_pg_type};
 
 /// Binary `COPY IN` stream.
 pub struct PgCopySink {
     writer: Pin<Box<BinaryCopyInWriter>>,
-    final_cols: Vec<ColumnSpec>,
+    final_cols: Vec<ColumnType>,
 }
 
 impl PgCopySink {
     pub async fn open(
         conn: &Client,
         load_table: &str,
-        final_cols: Vec<ColumnSpec>,
+        final_cols: Vec<ColumnType>,
     ) -> Result<Self, anyhow::Error> {
-        let pg_types = final_cols
-            .iter()
-            .map(map_colspec_to_pg_type)
-            .collect::<Vec<_>>();
+        let pg_types = final_cols.iter().map(pg_type).collect::<Vec<_>>();
         let binary_ddl = format!("COPY {} FROM STDIN WITH (FORMAT BINARY)", load_table);
         let sink = conn
             .copy_in(&binary_ddl)
@@ -112,8 +111,7 @@ pub struct PgLoad {
     pub prepare: Vec<Command>,
     pub load_table: String,
     pub publish: Vec<Command>,
-    pub cols: Vec<ColumnSpec>,
-    pub target: String,
+    pub columns: Vec<Field>,
 }
 
 /// `BEGIN` and set the role.
@@ -135,7 +133,7 @@ async fn start_txn(conn: &Client, role: Option<&str>) -> Result<(), anyhow::Erro
 async fn run_commands(
     conn: &Client,
     commands: &[Command],
-    cols: &[ColumnSpec],
+    cols: &[(String, ColumnType)],
 ) -> Result<(), anyhow::Error> {
     for cmd in commands {
         match cmd {
@@ -165,7 +163,7 @@ async fn in_txn(
     conn: &Client,
     role: Option<&str>,
     commands: &[Command],
-    cols: &[ColumnSpec],
+    cols: &[(String, ColumnType)],
 ) -> Result<(), anyhow::Error> {
     let ran = async {
         start_txn(conn, role).await?;
@@ -199,8 +197,7 @@ pub struct PgSink {
     role: Option<String>,
     load_table: String,
     publish: Vec<Command>,
-    cols: Vec<ColumnSpec>,
-    target: String,
+    cols: Vec<(String, ColumnType)>,
 }
 
 impl PgSink {
@@ -211,17 +208,21 @@ impl PgSink {
             prepare,
             load_table,
             publish,
-            cols,
-            target,
+            columns,
         } = load;
         anyhow::ensure!(!conns.is_empty(), "a Postgres load needs a connection");
+        let cols = columns
+            .iter()
+            .map(|field| Ok((field.name().clone(), column_type(field)?)))
+            .collect::<Result<Vec<_>, anyhow::Error>>()?;
         in_txn(&conns[0], role.as_deref(), &prepare, &cols).await?;
 
         let mut copies = Vec::with_capacity(conns.len());
         for conn in &conns {
             let opened = async {
                 start_txn(conn, role.as_deref()).await?;
-                PgCopySink::open(conn, &load_table, cols.clone()).await
+                let types = cols.iter().map(|(_, ty)| ty.clone()).collect();
+                PgCopySink::open(conn, &load_table, types).await
             }
             .await;
             match opened {
@@ -243,13 +244,7 @@ impl PgSink {
             load_table,
             publish,
             cols,
-            target,
         })
-    }
-
-    /// The landing `schema.table`.
-    pub fn target(&self) -> &str {
-        &self.target
     }
 
     /// Split the batch into one contiguous slice per stream.
