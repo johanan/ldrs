@@ -35,7 +35,7 @@ impl Task {
     pub async fn resolve(source: SrcStream, dests: Vec<DestSpec>) -> Result<Task, anyhow::Error> {
         match resolve_dests(dests, &source.schema) {
             Ok((dests, per_dest)) => {
-                let transforms = match transform_is_shared(&dests) {
+                let transforms = match dests.len() == 1 || transform_is_shared(&dests) {
                     true => Transforms::Shared(per_dest.into_iter().next().flatten()),
                     false => Transforms::PerDest(per_dest),
                 };
@@ -349,16 +349,15 @@ fn resolve_transform(
         .zip(targets)
         .map(|(source, target)| build_arrow_transform_strategy(source, target))
         .collect::<Result<Vec<_>, _>>()?;
-    match strategies.iter().any(Option::is_some) {
-        true => {
-            let out_schema = Arc::new(Schema::new_with_metadata(
-                targets.to_vec(),
-                schema.metadata().clone(),
-            ));
-            Ok((out_schema.clone(), Some((strategies, out_schema))))
-        }
-        false => Ok((schema.clone(), None)),
-    }
+    let out_schema = Arc::new(Schema::new_with_metadata(
+        targets.to_vec(),
+        schema.metadata().clone(),
+    ));
+    let transform = strategies
+        .iter()
+        .any(Option::is_some)
+        .then(|| (strategies, out_schema.clone()));
+    Ok((out_schema, transform))
 }
 
 /// Build one lazy pool per distinct connection URL. `build_pg_pool` opens no connections, so a URL
@@ -551,6 +550,32 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![source.clone()]));
         let (resolved, _) = resolve_dests(vec![pq_dest(vec![])], &schema).unwrap();
         assert_eq!(resolved[0].targets, vec![source]);
+    }
+
+    #[test]
+    fn a_metadata_only_override_sets_out_schema_without_a_transform() {
+        use arrow_schema::extension::{ExtensionType, Json, Uuid};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("payload", DataType::Utf8, true),
+            Field::new("id", DataType::FixedSizeBinary(16), true),
+        ]));
+        let declared = vec![
+            Field::new("payload", DataType::Utf8, true).with_extension_type(Json::default()),
+            Field::new("id", DataType::FixedSizeBinary(16), true).with_extension_type(Uuid),
+        ];
+
+        let (resolved, per_dest) = resolve_dests(vec![pq_dest(declared)], &schema).unwrap();
+
+        assert!(per_dest[0].is_none(), "physical types match so no cast runs");
+        assert_eq!(
+            resolved[0].out_schema.field(0).extension_type_name(),
+            Some(Json::NAME),
+        );
+        assert_eq!(
+            resolved[0].out_schema.field(1).extension_type_name(),
+            Some(Uuid::NAME),
+        );
     }
 
     use crate::plan::{DeltaDest, PqDest};

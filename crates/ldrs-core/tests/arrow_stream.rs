@@ -194,3 +194,54 @@ async fn a_cancelled_arrow_stream_leaves_the_table_unchanged() {
     assert_eq!(files(&dir.join("_delta_log"), ".json"), commits);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn metadata_only_column_override_lands_in_parquet_schema() {
+    use arrow_array::StringArray;
+    use arrow_schema::extension::{ExtensionType, Json};
+    use ldrs_core::plan::PqDest;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let dir = table_dir("ldrs_ffi_pq_json_ext");
+    let src_schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        DataType::Utf8,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        src_schema.clone(),
+        vec![Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#)]))],
+    )
+    .unwrap();
+    let iter = RecordBatchIterator::new(vec![Ok(batch)], src_schema);
+    let reader =
+        RecordBatchStreamReader::try_new(FFI_ArrowArrayStream::new(Box::new(iter))).unwrap();
+
+    let source = open_source(
+        SourceSpec::ArrowStream(reader),
+        &tokio::runtime::Handle::current(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let dests = vec![DestSpec::Pq(PqDest {
+        url: format!("file://{}/", dir.display()),
+        namer: Box::new(|_| Ok("part-0.parquet".to_string())),
+        bloom_filters: vec![],
+        max_rows: None,
+        max_bytes: None,
+        columns: vec![
+            Field::new("payload", DataType::Utf8, true).with_extension_type(Json::default()),
+        ],
+    })];
+    let task = Task::resolve(source, dests).await.unwrap();
+    run(task, &AtomicBool::new(false)).await.unwrap();
+
+    let file = std::fs::File::open(dir.join("part-0.parquet")).unwrap();
+    let read_schema = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .schema()
+        .clone();
+    assert_eq!(read_schema.field(0).extension_type_name(), Some(Json::NAME));
+    let _ = std::fs::remove_dir_all(dir);
+}
