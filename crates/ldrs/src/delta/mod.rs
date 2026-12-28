@@ -1,4 +1,4 @@
-use ldrs_arrow::{ColumnSpec, TimeUnit};
+use crate::column_spec::{ColumnSpec, TimeUnit};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -132,9 +132,9 @@ pub fn validate(parsed: &DeltaDestination) -> Result<(), anyhow::Error> {
         else {
             continue;
         };
-        if matches!(time_unit, TimeUnit::Nanos) {
+        if matches!(time_unit, TimeUnit::Nanosecond) {
             anyhow::bail!(
-                "column '{name}': delta stores microsecond timestamps, so 'time_unit: Nanos' cannot be written"
+                "column '{name}': delta stores microsecond timestamps, so 'time_unit: Nanosecond' cannot be written"
             );
         }
     }

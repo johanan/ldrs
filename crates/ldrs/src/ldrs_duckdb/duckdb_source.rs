@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::ldrs_config::config::ColumnDialect;
+
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DuckDbBlock {
     pub name: String,
@@ -13,6 +15,11 @@ pub struct DuckDbBlock {
         description = "Statements run after ldrs's overridable defaults (`.output`, and `SET TimeZone` in managed mode) and before the ones that may depend on them (`LOAD nanoarrow`, the derived secret or attach). So a `SET` here wins over ldrs's default, and an `INSTALL` here is in place before the `LOAD`."
     )]
     pub pre_sql: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Column metadata dialects read into ldrs types, in order. Defaults to `[]`."
+    )]
+    pub column_dialect: Option<Vec<ColumnDialect>>,
 }
 
 #[derive(Eq, PartialEq, Debug, Clone, Serialize, Deserialize, JsonSchema)]

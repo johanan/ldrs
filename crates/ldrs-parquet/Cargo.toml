@@ -7,11 +7,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-ldrs-arrow = { path = "../ldrs-arrow" }
 ldrs-storage = { path = "../ldrs-storage" }
 
 anyhow.workspace = true
-arrow.workspace = true
 bytes.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
@@ -24,4 +22,6 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+arrow.workspace = true
+ldrs-arrow = { path = "../ldrs-arrow" }
 ldrs-test-fixtures = { path = "../ldrs-test-fixtures" }

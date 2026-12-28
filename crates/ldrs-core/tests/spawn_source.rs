@@ -7,8 +7,9 @@ use arrow::ipc::writer::StreamWriter;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use futures::StreamExt;
-use ldrs_core::execute::run_task;
-use ldrs_core::plan::{DestSpec, PqDest, SourceSpec, Task};
+use ldrs_core::execute::{Task, run_task};
+use ldrs_core::plan::{DestSpec, PqDest, SourceSpec};
+use ldrs_core::source::{SrcStream, open_source};
 use ldrs_core::spawn::{Spawned, resolve_schema, spawn_arrow_source};
 use std::collections::HashMap;
 use std::fs::File;
@@ -317,6 +318,17 @@ async fn a_source_abandoned_by_its_consumer_settles_clean() {
     let _ = std::fs::remove_file(fixture);
 }
 
+/// Open a spawned source that is expected to produce a schema.
+async fn opened(spawned: Spawned) -> SrcStream {
+    open_source(
+        SourceSpec::Spawned(spawned),
+        &tokio::runtime::Handle::current(),
+    )
+    .await
+    .unwrap()
+    .expect("the source produced a schema")
+}
+
 /// A load failed by its source reports the source's error.
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn a_load_failed_by_its_source_reports_the_source_error() {
@@ -326,25 +338,23 @@ async fn a_load_failed_by_its_source_reports_the_source_error() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let task = Task {
-        name: "broken_source".to_string(),
-        source: SourceSpec::Spawned(shell_source(
-            format!(
-                "head -c {cut} '{}'; echo SOURCE_BROKE >&2; exit 1",
-                fixture.display()
-            ),
-            None,
-        )),
-        dests: vec![DestSpec::Pq(PqDest {
-            url: format!("file://{}/", dir.display()),
-            namer: Box::new(|_| Ok("part-0.parquet".to_string())),
-            bloom_filters: vec![],
-            max_rows: None,
-            max_bytes: None,
-            columns: vec![],
-            target: "part-0.parquet".to_string(),
-        })],
-    };
+    let source = opened(shell_source(
+        format!(
+            "head -c {cut} '{}'; echo SOURCE_BROKE >&2; exit 1",
+            fixture.display()
+        ),
+        None,
+    ))
+    .await;
+    let dests = vec![DestSpec::Pq(PqDest {
+        url: format!("file://{}/", dir.display()),
+        namer: Box::new(|_| Ok("part-0.parquet".to_string())),
+        bloom_filters: vec![],
+        max_rows: None,
+        max_bytes: None,
+        columns: vec![],
+    })];
+    let task = Task::resolve(source, dests).await.unwrap();
 
     let cancel = AtomicBool::new(false);
     let err = run_task(
@@ -369,19 +379,16 @@ async fn a_load_stopped_mid_stream_settles_its_source() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    let task = Task {
-        name: "stopped".to_string(),
-        source: SourceSpec::Spawned(shell_source(format!("cat '{}'", fixture.display()), None)),
-        dests: vec![DestSpec::Pq(PqDest {
-            url: format!("file://{}/", dir.display()),
-            namer: Box::new(|_| Ok("part-0.parquet".to_string())),
-            bloom_filters: vec![],
-            max_rows: None,
-            max_bytes: None,
-            columns: vec![],
-            target: "part-0.parquet".to_string(),
-        })],
-    };
+    let source = opened(shell_source(format!("cat '{}'", fixture.display()), None)).await;
+    let dests = vec![DestSpec::Pq(PqDest {
+        url: format!("file://{}/", dir.display()),
+        namer: Box::new(|_| Ok("part-0.parquet".to_string())),
+        bloom_filters: vec![],
+        max_rows: None,
+        max_bytes: None,
+        columns: vec![],
+    })];
+    let task = Task::resolve(source, dests).await.unwrap();
 
     let cancel = AtomicBool::new(true);
     let (rt, pools) = (tokio::runtime::Handle::current(), HashMap::new());

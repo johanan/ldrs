@@ -1,9 +1,10 @@
 use std::fs::File;
 use std::sync::Arc;
 
-use arrow_array::{Int8Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::types::Decimal32Type;
+use arrow_array::{Int8Array, Int64Array, RecordBatch, StringArray, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use ldrs_arrow::{ColumnType, build_arrow_transform_strategy, transform_batch};
+use ldrs_arrow::{ScaledInt, build_arrow_transform_strategy, default_target, transform_batch};
 use ldrs_parquet::{FileNamer, ParquetSink};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -155,15 +156,14 @@ async fn sink_rotates_by_bytes_within_a_row_group() {
 /// Snowflake sends DECIMAL(1,0) as Int8; the transformed column must write as parquet.
 #[tokio::test]
 async fn sink_writes_a_decimal_1_0_transformed_from_int8() {
-    let logical = ColumnType::Numeric(1, 0);
-    let strategy =
-        build_arrow_transform_strategy(logical.clone(), logical.clone(), &DataType::Int8).unwrap();
-    let source_schema = Arc::new(Schema::new(vec![Field::new("flag", DataType::Int8, true)]));
-    let target_schema = Arc::new(Schema::new(vec![Field::new(
-        "flag",
-        logical.to_arrow_datatype(),
-        true,
-    )]));
+    let source = Field::new("flag", DataType::Int8, true).with_extension_type(ScaledInt {
+        precision: 1,
+        scale: 0,
+    });
+    let target = default_target(&source);
+    let strategy = build_arrow_transform_strategy(&source, &target).unwrap();
+    let source_schema = Arc::new(Schema::new(vec![source]));
+    let target_schema = Arc::new(Schema::new(vec![target]));
     let batch = RecordBatch::try_new(
         source_schema,
         vec![Arc::new(Int8Array::from(vec![Some(1), Some(0), None]))],
@@ -185,11 +185,22 @@ async fn sink_writes_a_decimal_1_0_transformed_from_int8() {
     let results = sink.finish().await.unwrap();
 
     assert_eq!(results.len(), 1);
-    let (rows, schema) = read_rows(&dir, &results[0].0);
-    assert_eq!(rows, 3);
+    let file = File::open(format!("{}{}", dir, results[0].0)).unwrap();
+    let batch = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        schema.field_with_name("flag").unwrap().data_type(),
-        target_schema.field(0).data_type()
+        batch.schema().field(0).data_type(),
+        &DataType::Decimal32(1, 0)
+    );
+    let flags = batch.column(0).as_primitive::<Decimal32Type>();
+    assert_eq!(
+        flags.iter().collect::<Vec<_>>(),
+        vec![Some(1), Some(0), None]
     );
 }
 

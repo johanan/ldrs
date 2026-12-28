@@ -12,8 +12,8 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 anyhow.workspace = true
 chrono = "0.4.45"
-schemars.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

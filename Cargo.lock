@@ -1783,7 +1783,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "ldrs"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -1836,8 +1836,8 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "chrono",
- "schemars",
  "serde",
+ "serde_json",
  "test-log",
  "tracing",
  "uuid",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "ldrs-delta"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arrow",

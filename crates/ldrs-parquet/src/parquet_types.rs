@@ -1,6 +1,5 @@
-use ldrs_arrow::{ColumnSpec, TimeUnit};
-use parquet::basic::{DecimalType, LogicalType, TimestampType};
-use parquet::schema::types::Type::{GroupType, PrimitiveType};
+use arrow_schema::TimeUnit;
+use parquet::basic::{DecimalType, TimestampType};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -144,60 +143,9 @@ pub fn get_fields(
 
 fn time_unit_from(pq_unit: &parquet::basic::TimeUnit) -> TimeUnit {
     match pq_unit {
-        parquet::basic::TimeUnit::MILLIS => TimeUnit::Millis,
-        parquet::basic::TimeUnit::MICROS => TimeUnit::Micros,
-        parquet::basic::TimeUnit::NANOS => TimeUnit::Nanos,
-    }
-}
-
-/// Map a parquet primitive field to a `ColumnSpec` from its metadata.
-pub fn columnspec_from_parquet(field: &Arc<parquet::schema::types::Type>) -> Option<ColumnSpec> {
-    match field.as_ref() {
-        GroupType { .. } => None,
-        PrimitiveType { basic_info, .. } => {
-            let name = field.name().to_string();
-            match basic_info {
-                bi if bi.logical_type_ref().is_some() => match bi.logical_type_ref().unwrap() {
-                    LogicalType::String => Some(ColumnSpec::Text { name }),
-                    LogicalType::Timestamp(TimestampType {
-                        is_adjusted_to_u_t_c: true,
-                        unit,
-                    }) => Some(ColumnSpec::TimestampTz {
-                        name,
-                        time_unit: time_unit_from(unit),
-                    }),
-                    LogicalType::Timestamp(TimestampType {
-                        is_adjusted_to_u_t_c: false,
-                        unit,
-                    }) => Some(ColumnSpec::Timestamp {
-                        name,
-                        time_unit: time_unit_from(unit),
-                    }),
-                    LogicalType::Uuid => Some(ColumnSpec::Uuid { name }),
-                    LogicalType::Json => Some(ColumnSpec::Jsonb { name }),
-                    LogicalType::Decimal(DecimalType { scale, precision }) => {
-                        Some(ColumnSpec::Numeric {
-                            name,
-                            precision: *precision,
-                            scale: *scale,
-                        })
-                    }
-                    _ => None,
-                },
-                _ => match field.get_physical_type() {
-                    parquet::basic::Type::FLOAT => Some(ColumnSpec::Real { name }),
-                    parquet::basic::Type::DOUBLE => Some(ColumnSpec::Double { name }),
-                    parquet::basic::Type::INT32 => Some(ColumnSpec::Integer { name }),
-                    parquet::basic::Type::INT64 => Some(ColumnSpec::BigInt { name }),
-                    parquet::basic::Type::BOOLEAN => Some(ColumnSpec::Boolean { name }),
-                    parquet::basic::Type::INT96 => Some(ColumnSpec::Timestamp {
-                        name,
-                        time_unit: TimeUnit::Micros,
-                    }),
-                    _ => None,
-                },
-            }
-        }
+        parquet::basic::TimeUnit::MILLIS => TimeUnit::Millisecond,
+        parquet::basic::TimeUnit::MICROS => TimeUnit::Microsecond,
+        parquet::basic::TimeUnit::NANOS => TimeUnit::Nanosecond,
     }
 }
 
@@ -256,16 +204,6 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(field.data_type(), &micros);
-
-        let fields = get_fields(builder.metadata().file_metadata()).unwrap();
-        let observed = fields.iter().find(|f| f.name() == "observed_at").unwrap();
-        assert_eq!(
-            columnspec_from_parquet(observed),
-            Some(ColumnSpec::Timestamp {
-                name: "observed_at".into(),
-                time_unit: TimeUnit::Micros,
-            })
-        );
 
         let mut stream = builder.build().unwrap();
         let batch = stream.next().await.unwrap().unwrap();

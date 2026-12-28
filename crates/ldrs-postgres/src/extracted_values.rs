@@ -1,8 +1,10 @@
+use arrow_schema::TimeUnit;
 use bytes::BufMut;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use ldrs_arrow::{ColumnSpec, TypedColumnAccessor};
+use ldrs_arrow::TypedColumnAccessor;
 use postgres_types::{ToSql, Type, to_sql_checked};
 
+use crate::columns::ColumnType;
 use crate::{arrow_bridge::ToPgNumeric, pg_numeric::PgFixedNumeric};
 
 #[derive(Debug)]
@@ -64,54 +66,35 @@ pub struct ColumnConverter<'a> {
 impl<'a> ColumnConverter<'a> {
     pub fn new(
         accessor: &'a TypedColumnAccessor<'a>,
-        col_spec: &ColumnSpec,
+        column_type: &ColumnType,
     ) -> Result<Self, anyhow::Error> {
-        let strategy = match col_spec {
-            ColumnSpec::Boolean { .. } => ExtractionStrategy::Boolean,
-            ColumnSpec::BigInt { .. } => ExtractionStrategy::BigInt,
-            ColumnSpec::SmallInt { .. } => ExtractionStrategy::SmallInt,
-            ColumnSpec::Integer { .. } => ExtractionStrategy::Integer,
-            ColumnSpec::Double { .. } => ExtractionStrategy::Double,
-            ColumnSpec::Real { .. } => ExtractionStrategy::Real,
-            ColumnSpec::Text { .. } | ColumnSpec::Varchar { .. } => ExtractionStrategy::Text,
-            ColumnSpec::Numeric { scale, .. } => ExtractionStrategy::Numeric { scale: *scale },
-            ColumnSpec::Date { .. } => ExtractionStrategy::Date,
-            ColumnSpec::Timestamp {
-                time_unit: ldrs_arrow::TimeUnit::Second,
-                ..
-            } => ExtractionStrategy::TimestampSeconds,
-            ColumnSpec::Timestamp {
-                time_unit: ldrs_arrow::TimeUnit::Millis,
-                ..
-            } => ExtractionStrategy::TimestampMillis,
-            ColumnSpec::Timestamp {
-                time_unit: ldrs_arrow::TimeUnit::Micros,
-                ..
-            } => ExtractionStrategy::TimestampMicros,
-            ColumnSpec::Timestamp {
-                time_unit: ldrs_arrow::TimeUnit::Nanos,
-                ..
-            } => ExtractionStrategy::TimestampNanos,
-            ColumnSpec::TimestampTz {
-                time_unit: ldrs_arrow::TimeUnit::Second,
-                ..
-            } => ExtractionStrategy::TimestampTzSeconds,
-            ColumnSpec::TimestampTz {
-                time_unit: ldrs_arrow::TimeUnit::Millis,
-                ..
-            } => ExtractionStrategy::TimestampTzMillis,
-            ColumnSpec::TimestampTz {
-                time_unit: ldrs_arrow::TimeUnit::Micros,
-                ..
-            } => ExtractionStrategy::TimestampTzMicros,
-            ColumnSpec::TimestampTz {
-                time_unit: ldrs_arrow::TimeUnit::Nanos,
-                ..
-            } => ExtractionStrategy::TimestampTzNanos,
-            ColumnSpec::Uuid { .. } => ExtractionStrategy::Uuid,
-            ColumnSpec::Jsonb { .. } => ExtractionStrategy::Jsonb,
-            ColumnSpec::Bytea { .. } => ExtractionStrategy::Bytea,
-            _ => return Err(anyhow::anyhow!("Unsupported column spec: {:?}", col_spec)),
+        let strategy = match column_type {
+            ColumnType::Boolean => ExtractionStrategy::Boolean,
+            ColumnType::BigInt => ExtractionStrategy::BigInt,
+            ColumnType::SmallInt => ExtractionStrategy::SmallInt,
+            ColumnType::Integer => ExtractionStrategy::Integer,
+            ColumnType::Double => ExtractionStrategy::Double,
+            ColumnType::Real => ExtractionStrategy::Real,
+            ColumnType::Text | ColumnType::Varchar(_) => ExtractionStrategy::Text,
+            ColumnType::Numeric(_, scale) => ExtractionStrategy::Numeric { scale: *scale },
+            ColumnType::Date => ExtractionStrategy::Date,
+            ColumnType::Timestamp(TimeUnit::Second) => ExtractionStrategy::TimestampSeconds,
+            ColumnType::Timestamp(TimeUnit::Millisecond) => ExtractionStrategy::TimestampMillis,
+            ColumnType::Timestamp(TimeUnit::Microsecond) => ExtractionStrategy::TimestampMicros,
+            ColumnType::Timestamp(TimeUnit::Nanosecond) => ExtractionStrategy::TimestampNanos,
+            ColumnType::TimestampTz(TimeUnit::Second) => ExtractionStrategy::TimestampTzSeconds,
+            ColumnType::TimestampTz(TimeUnit::Millisecond) => ExtractionStrategy::TimestampTzMillis,
+            ColumnType::TimestampTz(TimeUnit::Microsecond) => ExtractionStrategy::TimestampTzMicros,
+            ColumnType::TimestampTz(TimeUnit::Nanosecond) => ExtractionStrategy::TimestampTzNanos,
+            ColumnType::Uuid => ExtractionStrategy::Uuid,
+            ColumnType::Jsonb => ExtractionStrategy::Jsonb,
+            ColumnType::Bytea => ExtractionStrategy::Bytea,
+            ColumnType::FixedSizeBinary(_) => {
+                return Err(anyhow::anyhow!(
+                    "Unsupported column type: {:?}",
+                    column_type
+                ));
+            }
         };
 
         Ok(ColumnConverter { accessor, strategy })
@@ -281,8 +264,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         ));
         let accessor = TypedColumnAccessor::new(&array);
-        let converter =
-            ColumnConverter::new(&accessor, &ColumnSpec::Date { name: "d".into() }).unwrap();
+        let converter = ColumnConverter::new(&accessor, &ColumnType::Date).unwrap();
 
         for (row, expected) in dates.iter().enumerate() {
             let mut got = BytesMut::new();
@@ -301,10 +283,10 @@ mod tests {
         }
     }
 
-    /// Encode row 0 of `array` as `spec`: whether it went out as a NULL, or the encode error.
-    fn encode(array: ArrayRef, spec: ColumnSpec, ty: &Type) -> Result<bool, String> {
+    /// Encode row 0 of `array` as `column_type`: whether it went out as a NULL, or the encode error.
+    fn encode(array: ArrayRef, column_type: ColumnType, ty: &Type) -> Result<bool, String> {
         let accessor = TypedColumnAccessor::new(&array);
-        let converter = ColumnConverter::new(&accessor, &spec).unwrap();
+        let converter = ColumnConverter::new(&accessor, &column_type).unwrap();
         converter
             .extract_value(0)
             .to_sql(ty, &mut BytesMut::new())
@@ -316,18 +298,18 @@ mod tests {
     fn a_date_chrono_cannot_hold_is_an_error_not_a_null() {
         // About 548,000 years past 1970: a valid Date32, beyond chrono's range.
         let array: ArrayRef = Arc::new(Date32Array::from(vec![200_000_000]));
-        let encoded = encode(array, ColumnSpec::Date { name: "d".into() }, &Type::DATE);
+        let encoded = encode(array, ColumnType::Date, &Type::DATE);
         assert!(encoded.is_err(), "sent as NULL: {encoded:?}");
     }
 
     #[test]
     fn a_timestamp_chrono_cannot_hold_is_an_error_not_a_null() {
         let array: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![i64::MAX]));
-        let spec = ColumnSpec::Timestamp {
-            name: "t".into(),
-            time_unit: ldrs_arrow::TimeUnit::Micros,
-        };
-        let encoded = encode(array, spec, &Type::TIMESTAMP);
+        let encoded = encode(
+            array,
+            ColumnType::Timestamp(TimeUnit::Microsecond),
+            &Type::TIMESTAMP,
+        );
         assert!(encoded.is_err(), "sent as NULL: {encoded:?}");
     }
 }

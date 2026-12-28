@@ -1,32 +1,28 @@
+use crate::columns::ColumnType;
 use anyhow::Context;
 use bytes::{BufMut, BytesMut};
-use ldrs_arrow::{ColumnSpec, ColumnType};
 use postgres_types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::Client;
 
-pub fn map_colspec_to_pg_ddl(pq: &ColumnSpec) -> String {
-    match pq {
-        ColumnSpec::SmallInt { name } => format!("{} smallint", name),
-        ColumnSpec::BigInt { name } => format!("{} bigint", name),
-        ColumnSpec::Boolean { name } => format!("{} boolean", name),
-        ColumnSpec::Double { name } => format!("{} double precision", name),
-        ColumnSpec::Integer { name } => format!("{} integer", name),
-        ColumnSpec::Jsonb { name } => format!("{} jsonb", name),
-        ColumnSpec::Numeric {
-            name,
-            precision,
-            scale,
-        } => format!("{} numeric({}, {})", name, precision, scale),
-        ColumnSpec::Timestamp { name, .. } => format!("{} timestamp", name),
-        ColumnSpec::TimestampTz { name, .. } => format!("{} timestamptz", name),
-        ColumnSpec::Date { name } => format!("{} date", name),
-        ColumnSpec::Real { name } => format!("{} real", name),
-        ColumnSpec::Text { name } => format!("{} text", name),
-        ColumnSpec::Uuid { name } => format!("{} uuid", name),
-        ColumnSpec::Varchar { name, length } => format!("{} varchar({})", name, length),
-        ColumnSpec::Custom { name, ddl_type } => format!("{} {}", name, ddl_type),
-        ColumnSpec::Bytea { name } => format!("{} bytea", name),
-        ColumnSpec::FixedSizeBinary { name, .. } => format!("{} bytea", name),
+pub fn column_ddl(name: &str, column_type: &ColumnType) -> String {
+    match column_type {
+        ColumnType::SmallInt => format!("{} smallint", name),
+        ColumnType::BigInt => format!("{} bigint", name),
+        ColumnType::Boolean => format!("{} boolean", name),
+        ColumnType::Double => format!("{} double precision", name),
+        ColumnType::Integer => format!("{} integer", name),
+        ColumnType::Jsonb => format!("{} jsonb", name),
+        ColumnType::Numeric(precision, scale) => {
+            format!("{} numeric({}, {})", name, precision, scale)
+        }
+        ColumnType::Timestamp(_) => format!("{} timestamp", name),
+        ColumnType::TimestampTz(_) => format!("{} timestamptz", name),
+        ColumnType::Date => format!("{} date", name),
+        ColumnType::Real => format!("{} real", name),
+        ColumnType::Text => format!("{} text", name),
+        ColumnType::Uuid => format!("{} uuid", name),
+        ColumnType::Varchar(length) => format!("{} varchar({})", name, length),
+        ColumnType::Bytea | ColumnType::FixedSizeBinary(_) => format!("{} bytea", name),
     }
 }
 
@@ -39,24 +35,20 @@ pub async fn execute_prepared_stmt(
     client: &Client,
     sql: &str,
     params: &[(String, String)],
-    cols: &[ColumnSpec],
+    cols: &[(String, ColumnType)],
 ) -> Result<(), anyhow::Error> {
     // Type each bind from the target columns by name. The table's columns are the resolved
     // schema, so a bound key is present by definition. A type with no typed arm, or an unmatched
     // name, goes to the server as text and is parsed as the column's type there.
-    let typed: Vec<(&String, Option<ColumnType>)> = params
+    let param_types = params
         .iter()
         .map(|(name, value)| {
             let ty = cols
                 .iter()
-                .find(|c| c.name().eq_ignore_ascii_case(name))
-                .map(ColumnType::from);
+                .find(|(col, _)| col.eq_ignore_ascii_case(name))
+                .map(|(_, ty)| ty);
             (value, ty)
         })
-        .collect();
-    let param_types = typed
-        .iter()
-        .map(|(value, ty)| (*value, ty.as_ref()))
         .collect::<Vec<_>>();
 
     let param_values = param_types
@@ -77,11 +69,11 @@ pub async fn execute_prepared_stmt(
 pub async fn execute_create_table(
     client: &Client,
     table: &str,
-    columns: &[ColumnSpec],
+    columns: &[(String, ColumnType)],
 ) -> Result<(), anyhow::Error> {
     let col_ddl = columns
         .iter()
-        .map(map_colspec_to_pg_ddl)
+        .map(|(name, column_type)| column_ddl(name, column_type))
         .collect::<Vec<String>>();
     let mut ddl = format!("CREATE TABLE if not exists {} (", table);
     let fields_ddl = col_ddl.join(", ");
@@ -94,11 +86,11 @@ pub async fn execute_create_table(
 pub async fn execute_create_unlogged_table(
     client: &Client,
     table: &str,
-    columns: &[ColumnSpec],
+    columns: &[(String, ColumnType)],
 ) -> Result<(), anyhow::Error> {
     let col_ddl = columns
         .iter()
-        .map(map_colspec_to_pg_ddl)
+        .map(|(name, column_type)| column_ddl(name, column_type))
         .collect::<Vec<String>>();
     let mut ddl = format!("CREATE UNLOGGED TABLE {} (", table);
     let fields_ddl = col_ddl.join(", ");
@@ -112,11 +104,11 @@ pub async fn execute_insert_select(
     client: &Client,
     source: &str,
     target: &str,
-    columns: &[ColumnSpec],
+    columns: &[(String, ColumnType)],
 ) -> Result<(), anyhow::Error> {
     let cols = columns
         .iter()
-        .map(|col| col.name())
+        .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     let insert = format!(
@@ -132,7 +124,7 @@ pub async fn execute_merge(
     source: &str,
     target: &str,
     keys: &[String],
-    columns: &[ColumnSpec],
+    columns: &[(String, ColumnType)],
 ) -> Result<(), anyhow::Error> {
     let on = keys
         .iter()
@@ -141,17 +133,17 @@ pub async fn execute_merge(
         .join(" and ");
     let update = columns
         .iter()
-        .map(|col| format!("{} = source.{}", col.name(), col.name()))
+        .map(|(name, _)| format!("{} = source.{}", name, name))
         .collect::<Vec<_>>()
         .join(", ");
     let insert = columns
         .iter()
-        .map(|col| col.name())
+        .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     let insert_values = columns
         .iter()
-        .map(|col| format!("source.{}", col.name()))
+        .map(|(name, _)| format!("source.{}", name))
         .collect::<Vec<_>>()
         .join(", ");
     let merge_sql = format!(
@@ -242,98 +234,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_map_parquet_to_ddl() {
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::SmallInt { name: "id".into() }),
-            "id smallint"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::BigInt { name: "id".into() }),
-            "id bigint"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Boolean {
-                name: "is_active".into()
-            }),
-            "is_active boolean"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Double {
-                name: "price".into()
-            }),
-            "price double precision"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Integer { name: "age".into() }),
-            "age integer"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Jsonb {
-                name: "data".into()
-            }),
-            "data jsonb"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Numeric {
-                name: "amount".into(),
-                precision: 10,
-                scale: 2,
-            }),
-            "amount numeric(10, 2)"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Timestamp {
-                name: "created_at".into(),
-                time_unit: ldrs_arrow::TimeUnit::Millis,
-            }),
-            "created_at timestamp"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::TimestampTz {
-                name: "updated_at".into(),
-                time_unit: ldrs_arrow::TimeUnit::Micros,
-            }),
-            "updated_at timestamptz"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Date { name: "dob".into() }),
-            "dob date"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Real {
-                name: "score".into()
-            }),
-            "score real"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Text {
-                name: "description".into()
-            }),
-            "description text"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Uuid { name: "id".into() }),
-            "id uuid"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Varchar {
-                name: "name".into(),
-                length: 100
-            }),
-            "name varchar(100)"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Custom {
-                name: "custom".into(),
-                ddl_type: "custom_type".into(),
-            }),
-            "custom custom_type"
-        );
-        assert_eq!(
-            map_colspec_to_pg_ddl(&ColumnSpec::Bytea {
-                name: "data".into()
-            }),
-            "data bytea"
-        );
+    fn column_types_render_their_ddl() {
+        let cases = [
+            (ColumnType::SmallInt, "smallint"),
+            (ColumnType::BigInt, "bigint"),
+            (ColumnType::Boolean, "boolean"),
+            (ColumnType::Double, "double precision"),
+            (ColumnType::Integer, "integer"),
+            (ColumnType::Jsonb, "jsonb"),
+            (ColumnType::Numeric(10, 2), "numeric(10, 2)"),
+            (
+                ColumnType::Timestamp(arrow_schema::TimeUnit::Millisecond),
+                "timestamp",
+            ),
+            (
+                ColumnType::TimestampTz(arrow_schema::TimeUnit::Microsecond),
+                "timestamptz",
+            ),
+            (ColumnType::Date, "date"),
+            (ColumnType::Real, "real"),
+            (ColumnType::Text, "text"),
+            (ColumnType::Uuid, "uuid"),
+            (ColumnType::Varchar(100), "varchar(100)"),
+            (ColumnType::Bytea, "bytea"),
+            (ColumnType::FixedSizeBinary(16), "bytea"),
+        ];
+        for (column_type, ddl) in cases {
+            assert_eq!(column_ddl("c", &column_type), format!("c {ddl}"));
+        }
     }
 }

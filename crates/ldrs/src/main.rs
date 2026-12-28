@@ -422,8 +422,6 @@ fn run_config(args: &RunArgs) -> Result<LdrsConfig, anyhow::Error> {
         src_defaults: None,
         version: None,
         destinations: None,
-        finalize: None,
-        lua_modules: None,
         tables: vec![Value::Mapping(block)],
     })
 }

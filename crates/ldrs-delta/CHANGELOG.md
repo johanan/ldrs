@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.1] - 2026-12-28
+
+### Refactor
+
+- *(arrow)* Logical types now Arrow extensions
+
+Added extensions for scaled_int, varchar, and utc_timestamp. These are
+types that have a logical type not expressed by the physical type. This
+allows the ldrs-arrow crate to just depend on Arrow.
+
+
 ## [0.3.0] - 2026-12-07
 
 ### Dependencies

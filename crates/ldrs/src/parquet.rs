@@ -1,5 +1,5 @@
+use crate::column_spec::ColumnSpec;
 use anyhow::Context;
-use ldrs_arrow::ColumnSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;

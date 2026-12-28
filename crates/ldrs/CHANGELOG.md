@@ -2,6 +2,43 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.29.0] - 2026-12-28
+
+### Bug Fixes
+
+- *(core)* Schema from target fields
+
+When no transforms were present, resolve_transform would eat the
+metadata-only overrides. This ensures they always come through.
+
+
+### Refactor
+
+- *(arrow)* Logical types now Arrow extensions
+
+Added extensions for scaled_int, varchar, and utc_timestamp. These are
+types that have a logical type not expressed by the physical type. This
+allows the ldrs-arrow crate to just depend on Arrow.
+
+- *(postgres)* ColumnType in Postgres
+
+Now that the ldrs column types are no longer in ldrs-arrow they land
+where they are needed. Postgres now uses ColumnType to explicit define
+the types it needs for postgres steps.
+
+- *(core)* Target fields and results refactor
+
+Now that the low level types have changed, we need to refactor how to
+define and output columns and types.
+
+- [**breaking**] *(shell)* ColumnSpec, results, and drop finalize
+
+ColumnSpec needed somewhere to go and now it is fully just a result type
+to express the columns.
+
+Lua finalize is removed now.
+
+
 ## [0.28.0] - 2026-12-07
 
 ### Dependencies

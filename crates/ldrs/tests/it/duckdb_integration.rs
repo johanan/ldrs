@@ -4,7 +4,7 @@
 //! Source data is the Palmer Penguins fixture in `test_data/duckdb` (see its README).
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, Date32Array, Decimal64Array, FixedSizeBinaryArray,
+    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float64Array, Int16Array, Int32Array, Int64Array, StringArray, TimestampMicrosecondArray,
     TimestampMillisecondArray,
 };
@@ -201,8 +201,8 @@ tables:
     assert_eq!(field("c_integer"), DataType::Int32);
     assert_eq!(field("c_smallint"), DataType::Int16);
     assert_eq!(field("c_varchar"), DataType::Utf8);
-    // duckdb sends Decimal128(18,4); ldrs narrows to the smallest width that fits
-    assert_eq!(field("c_decimal"), DataType::Decimal64(18, 4));
+    // duckdb sends Decimal128(18,4) and the width passes through
+    assert_eq!(field("c_decimal"), DataType::Decimal128(18, 4));
     assert_eq!(field("c_double"), DataType::Float64);
     assert_eq!(field("c_boolean"), DataType::Boolean);
     assert_eq!(field("c_date"), DataType::Date32);
@@ -263,7 +263,7 @@ tables:
     assert_eq!(
         col("c_decimal")
             .as_any()
-            .downcast_ref::<Decimal64Array>()
+            .downcast_ref::<Decimal128Array>()
             .unwrap()
             .value(0),
         123_456_781_234,

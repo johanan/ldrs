@@ -2,7 +2,6 @@ use std::ffi::OsString;
 
 use handlebars::handlebars_helper;
 use heck::ToShoutySnakeCase;
-use ldrs_arrow::ColumnType;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
@@ -92,7 +91,8 @@ pub fn collect_vars_by_prefix<'a>(
         .collect()
 }
 
-const SIMPLE_TYPES: &[&str] = &[
+/// Type suffixes stripped from a param key.
+const TYPE_SUFFIXES: &[&str] = &[
     "_UUID",
     "_INT",
     "_BIGINT",
@@ -111,27 +111,15 @@ const SIMPLE_TYPES: &[&str] = &[
 
 /// Collects query parameters from environment variables.
 /// This function should be used with `get_all_ldrs_env_vars()` to find all LDRS_PARAM_* variables.
-/// The funciton will find all env vars that start with "LDRS_PARAM_" and return a vector of tuples containing the parameter name, value, and column type.
+/// The funciton will find all env vars that start with "LDRS_PARAM_" and return a vector of tuples containing the parameter name and value.
 /// The parameter name is the key without the prefix "LDRS_PARAM_" so `LDRS_PARAM_P1` will be returned as `P1`.
-/// In addition this function will also parse the column type from the suffix of the parameter name.
-/// So `LDRS_PARAM_P1_INT` will be returned as `P1` with a column type of `ColumnType::Int`.
-pub fn collect_params(params: &[(String, String)]) -> Vec<(String, String, Option<ColumnType>)> {
+/// A type suffix is stripped from the name, so `LDRS_PARAM_P1_INT` is also returned as `P1`.
+pub fn collect_params(params: &[(String, String)]) -> Vec<(String, String)> {
     let mut ldrs_params = params
         .iter()
         .filter_map(|(key, value)| {
-            key.strip_prefix("LDRS_PARAM_").map(|suffix| {
-                for simple_type in SIMPLE_TYPES {
-                    if let Some(key) = suffix.strip_suffix(simple_type) {
-                        let simple_type_rest = &simple_type[1..];
-                        // at least output if something failed
-                        let column_type = ColumnType::try_from(simple_type_rest)
-                            .map_err(|e| warn!("Failed to parse column type: {}", e))
-                            .ok();
-                        return (key.to_string(), value.to_string(), column_type);
-                    }
-                }
-                (suffix.to_string(), value.to_string(), None)
-            })
+            key.strip_prefix("LDRS_PARAM_")
+                .map(|suffix| (strip_type_suffix(suffix).to_string(), value.to_string()))
         })
         .collect::<Vec<_>>();
     // ensure that the params are sorted by key
@@ -139,29 +127,34 @@ pub fn collect_params(params: &[(String, String)]) -> Vec<(String, String, Optio
     ldrs_params
 }
 
+fn strip_type_suffix(key: &str) -> &str {
+    match TYPE_SUFFIXES
+        .iter()
+        .find_map(|suffix| key.strip_suffix(suffix))
+    {
+        Some(stripped) => stripped,
+        None => key,
+    }
+}
+
 /// Finds all the parameters for a given key tied to this execution.
 /// This function should be used with `collect_params()` to find all LDRS_PARAM_* variables and clean them up.
 /// For example, the key `public.users` will return all parameters that start with `LDRS_PARAM_PUBLIC_USERS_`.
 /// This allows you to target specific parameters for a given query.
-pub fn get_params_for_key(
-    key: &str,
-    params: &[(String, String, Option<ColumnType>)],
-) -> Vec<(String, Option<ColumnType>)> {
+pub fn get_params_for_key(key: &str, params: &[(String, String)]) -> Vec<String> {
     let prefix = format!("{}_", key);
     params
         .iter()
-        .filter(|(key, _, _)| key.starts_with(&prefix))
-        .map(|(_, value, param_type)| (value.to_string(), param_type.clone()))
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, value)| value.to_string())
         .collect::<Vec<_>>()
 }
 
-pub fn get_params_default(
-    params: &[(String, String, Option<ColumnType>)],
-) -> Vec<(String, Option<ColumnType>)> {
+pub fn get_params_default(params: &[(String, String)]) -> Vec<String> {
     params
         .iter()
-        .filter(|(key, _, _)| !key.contains('_'))
-        .map(|(_, value, param_type)| (value.to_string(), param_type.clone()))
+        .filter(|(key, _)| !key.contains('_'))
+        .map(|(_, value)| value.to_string())
         .collect::<Vec<_>>()
 }
 
@@ -171,8 +164,8 @@ pub fn get_params_default(
 /// Also default parameters are returned if no key is provided.
 pub fn get_params_for_stmt_with_default(
     key: Option<&str>,
-    params: &[(String, String, Option<ColumnType>)],
-) -> Vec<(String, Option<ColumnType>)> {
+    params: &[(String, String)],
+) -> Vec<String> {
     debug!("Getting params for key: {:?}", key);
     let key_params = key.map(|k| get_params_for_key(k, params));
     debug!("Key params: {:?}", key_params);
@@ -185,14 +178,14 @@ pub fn get_params_for_stmt_with_default(
 
 pub fn get_env_values_by_keys<'a>(
     keys: &'a [String],
-    env_vars: &'a [(String, String, Option<ColumnType>)],
-) -> Vec<(String, Option<ColumnType>)> {
+    env_vars: &'a [(String, String)],
+) -> Vec<String> {
     keys.iter()
         .filter_map(|key| {
             env_vars
                 .iter()
-                .find(|(k, _, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v, t)| (v.clone(), t.clone()))
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.clone())
         })
         .collect::<Vec<_>>()
 }
@@ -372,15 +365,15 @@ mod tests {
     fn env_values_bind_in_key_order_not_lexical() {
         // collect_params leaves env vars lexically sorted; when param_keys is given, binding must
         // follow the param_keys order, not that lexical order (the P10-between-P1-P2 footgun).
-        let env_vars: Vec<(String, String, Option<ColumnType>)> = vec![
-            ("P1".to_string(), "one".to_string(), None),
-            ("P2".to_string(), "two".to_string(), None),
+        let env_vars = vec![
+            ("P1".to_string(), "one".to_string()),
+            ("P2".to_string(), "two".to_string()),
         ];
         let keys = vec!["P2".to_string(), "P1".to_string()];
         let bound = get_env_values_by_keys(&keys, &env_vars);
         assert_eq!(
             bound,
-            vec![("two".to_string(), None), ("one".to_string(), None)],
+            vec!["two".to_string(), "one".to_string()],
             "params must bind in param_keys order (P2, P1), not lexical env order"
         );
     }
