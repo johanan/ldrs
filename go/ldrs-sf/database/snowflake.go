@@ -18,7 +18,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/snowflakedb/gosnowflake"
+	"github.com/snowflakedb/gosnowflake/v2"
+	"github.com/snowflakedb/gosnowflake/v2/arrowbatches"
 )
 
 type SnowflakeConn struct {
@@ -128,10 +129,10 @@ func captureRows(rows *sql.Rows) (StatementResult, error) {
 
 func (sf *SnowflakeConn) ExecuteQuery(ctx context.Context, query string, args []any, numReaders int) error {
 	pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	sf_ctx := gosnowflake.WithArrowBatchesTimestampOption(
+	sf_ctx := arrowbatches.WithTimestampOption(
 		gosnowflake.WithArrowAllocator(
-			gosnowflake.WithArrowBatches(
-				gosnowflake.WithHigherPrecision(ctx)), pool), gosnowflake.UseMillisecondTimestamp)
+			arrowbatches.WithArrowBatches(
+				gosnowflake.WithHigherPrecision(ctx)), pool), arrowbatches.UseMillisecondTimestamp)
 
 	conn, err := sf.Snowflake.Conn(sf_ctx)
 	if err != nil {
@@ -150,7 +151,7 @@ func (sf *SnowflakeConn) ExecuteQuery(ctx context.Context, query string, args []
 	}
 	defer rows.Close()
 
-	batches, err := rows.(gosnowflake.SnowflakeRows).GetArrowBatches()
+	batches, err := arrowbatches.GetArrowBatches(rows.(gosnowflake.SnowflakeRows))
 	if err != nil {
 		return err
 	}
