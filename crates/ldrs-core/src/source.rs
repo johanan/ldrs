@@ -1,5 +1,5 @@
-//! Source opening: turn a resolved [`SourceSpec`] into a running batch stream plus the schema and
-//! columns the sinks are built against. [`StreamType`] is the union of source streams the executor
+//! Source opening: turn a resolved [`SourceSpec`] into a running batch stream plus the schema the
+//! sinks are built against, or settle it when it produced no schema. [`StreamType`] is the union of source streams the executor
 //! drives.
 
 use std::pin::pin;
@@ -8,8 +8,7 @@ use arrow::ffi_stream::RecordBatchStreamReader;
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use futures::Stream;
-use ldrs_arrow::ColumnSpec;
-use ldrs_parquet::{SpawnedStoreReader, builder_from_url, columnspec_from_parquet, get_fields};
+use ldrs_parquet::{SpawnedStoreReader, builder_from_url};
 use parquet::arrow::async_reader::ParquetRecordBatchStream;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
@@ -45,61 +44,76 @@ impl Stream for StreamType {
     }
 }
 
-/// An opened source: its schema (`None` if the stream never produced one), the batch stream, the
-/// source columns, the cleanup handle carrying the settlement verdict, and the files loaded (for
-/// `PhaseOutput`).
+/// An opened source with a known schema: the batch stream and the cleanup handle carrying the
+/// settlement verdict.
 pub struct SrcStream {
-    pub schema: Option<SchemaRef>,
+    pub schema: SchemaRef,
     pub stream_type: StreamType,
-    pub source_cols: Vec<ColumnSpec>,
     pub cleanup_handle: Option<JoinHandle<Result<(), anyhow::Error>>>,
-    pub source_files: Option<Vec<String>>,
 }
 
-/// Open a resolved source: build the object store / spawn the process and read its batches, producing
-/// the schema and columns the sinks are built against.
+impl SrcStream {
+    /// Drop the batch stream, then reap the source and report how it exited.
+    pub async fn settle(self) -> Result<(), anyhow::Error> {
+        drop(self.stream_type);
+        reap_source(self.cleanup_handle).await
+    }
+}
+
+/// Open a resolved source: build the object store / spawn the process and read its batches. `None`
+/// when the source produced no schema; that source is already settled.
 pub async fn open_source(
     spec: SourceSpec,
     cloud_io_rt: &tokio::runtime::Handle,
-) -> Result<SrcStream, anyhow::Error> {
-    match spec {
+) -> Result<Option<SrcStream>, anyhow::Error> {
+    let (schema, stream_type, cleanup_handle) = match spec {
         SourceSpec::File { url } => {
             let src_url = Url::parse(&url)?;
             let builder = builder_from_url(src_url, cloud_io_rt.clone()).await?;
             let schema = builder.schema().clone();
-            let file_md = builder.metadata().clone();
-            let fields = get_fields(file_md.file_metadata())?;
             // matches DuckDB STANDARD_VECTOR_SIZE
             let stream = builder.with_batch_size(2048).build()?;
-            let source_cols = fields
-                .iter()
-                .filter_map(columnspec_from_parquet)
-                .collect::<Vec<_>>();
-            Ok(SrcStream {
-                schema: Some(schema),
-                stream_type: StreamType::Parquet(stream),
-                source_cols,
-                cleanup_handle: None,
-                source_files: Some(vec![url]),
-            })
+            (Some(schema), StreamType::Parquet(stream), None)
         }
         SourceSpec::Spawned(spawned) => {
             let arrow_stream = spawn_arrow_source(spawned);
             let schema = resolve_schema(arrow_stream.schema_rx).await;
-            Ok(SrcStream {
+            (
                 schema,
-                stream_type: StreamType::Receiver(arrow_stream.batch_stream),
-                source_cols: vec![],
-                cleanup_handle: Some(arrow_stream.command_handle),
-                source_files: None,
-            })
+                StreamType::Receiver(arrow_stream.batch_stream),
+                Some(arrow_stream.command_handle),
+            )
         }
-        SourceSpec::ArrowStream(reader) => Ok(SrcStream {
-            schema: Some(reader.schema()),
-            stream_type: StreamType::Reader(reader),
-            source_cols: vec![],
-            cleanup_handle: None,
-            source_files: None,
-        }),
+        SourceSpec::ArrowStream(reader) => {
+            (Some(reader.schema()), StreamType::Reader(reader), None)
+        }
+    };
+    match schema {
+        Some(schema) => Ok(Some(SrcStream {
+            schema,
+            stream_type,
+            cleanup_handle,
+        })),
+        None => {
+            // Drop the stream first so a child blocked on a full channel can exit.
+            drop(stream_type);
+            reap_source(cleanup_handle).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Await a spawned source's cleanup task, if any, and report whether it settled cleanly. A
+/// truncated stream reads without error, so a non-zero child exit surfaces only here. `None` (e.g.
+/// the file source) settles clean. Also reaps the child on every path.
+pub(crate) async fn reap_source(
+    handle: Option<JoinHandle<Result<(), anyhow::Error>>>,
+) -> Result<(), anyhow::Error> {
+    match handle {
+        Some(h) => match h.await {
+            Ok(inner) => inner,
+            Err(e) => Err(anyhow::anyhow!("ldrs-sf task panicked: {}", e)),
+        },
+        None => Ok(()),
     }
 }

@@ -2,16 +2,24 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use arrow::{
-    array::AsArray, buffer::Buffer, compute::CastOptions, datatypes::Decimal128Type,
+    array::AsArray,
+    buffer::Buffer,
+    compute::CastOptions,
+    datatypes::{Decimal32Type, Decimal64Type, Decimal128Type, Int32Type, Int64Type},
     util::display::FormatOptions,
 };
 use arrow_array::{
-    Array, ArrayRef, Decimal32Array, Decimal64Array, FixedSizeBinaryArray, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    Array, ArrayRef, BinaryArrayType, FixedSizeBinaryArray, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringArrayType,
+    StringViewArray,
 };
-use arrow_schema::{DataType, Field, SchemaRef};
+use arrow_schema::{
+    DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION, DataType, Field,
+    SchemaRef,
+    extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType},
+};
 
-use crate::types::{ColumnSpec, ColumnType, TimeUnit};
+use crate::{ScaledInt, UtcTimestamp};
 
 pub fn fast_pow10(exp: i32) -> f64 {
     match exp {
@@ -41,7 +49,9 @@ pub fn fast_pow10(exp: i32) -> f64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrowCustomTransform {
     Uuid,
-    UuidToString,
+    UuidToString {
+        target_type: arrow_schema::DataType,
+    },
     Double {
         scale: i32,
     },
@@ -51,7 +61,6 @@ pub enum ArrowCustomTransform {
         target_type: arrow_schema::DataType,
     },
     IntToDecimal {
-        precision: u8,
         scale: i8,
         target_type: arrow_schema::DataType,
     },
@@ -63,173 +72,150 @@ pub enum ArrowColumnTransformStrategy {
     Custom(ArrowCustomTransform),
 }
 
-impl TimeUnit {
-    pub fn to_arrow_timeunit(&self) -> arrow_schema::TimeUnit {
-        match self {
-            TimeUnit::Second => arrow_schema::TimeUnit::Second,
-            TimeUnit::Millis => arrow_schema::TimeUnit::Millisecond,
-            TimeUnit::Micros => arrow_schema::TimeUnit::Microsecond,
-            TimeUnit::Nanos => arrow_schema::TimeUnit::Nanosecond,
-        }
+/// The decimal type with the narrowest storage that holds `precision`.
+pub fn decimal_datatype(precision: u8, scale: i8) -> DataType {
+    match precision {
+        ..=DECIMAL32_MAX_PRECISION => DataType::Decimal32(precision, scale),
+        ..=DECIMAL64_MAX_PRECISION => DataType::Decimal64(precision, scale),
+        ..=DECIMAL128_MAX_PRECISION => DataType::Decimal128(precision, scale),
+        _ => DataType::Decimal256(precision, scale),
     }
 }
 
-impl ColumnSpec {
-    /// This will add the arrow extension using Arrow extensions
-    /// for right now this is used to pass logical type information
-    /// right now just for Uuid and Json
-    pub fn to_arrow_field(&self) -> Field {
-        let col_type = ColumnType::from(self);
-        let field = Field::new(self.name(), col_type.to_arrow_datatype(), true);
-        match self {
-            ColumnSpec::Uuid { .. } => field.with_extension_type(arrow_schema::extension::Uuid),
-            ColumnSpec::Jsonb { .. } => {
-                field.with_extension_type(arrow_schema::extension::Json::default())
-            }
-            _ => field,
+/// The target for a `source` column: the type its extension declares, else the source unchanged.
+pub fn default_target(source: &Field) -> Field {
+    match declared_type(source) {
+        Some(data_type) => {
+            let mut metadata = source.metadata().clone();
+            metadata.remove(EXTENSION_TYPE_NAME_KEY);
+            metadata.remove(EXTENSION_TYPE_METADATA_KEY);
+            source
+                .clone()
+                .with_data_type(data_type)
+                .with_metadata(metadata)
         }
+        None => source.clone(),
     }
 }
 
-impl ColumnType {
-    pub fn to_arrow_datatype(&self) -> DataType {
-        match self {
-            ColumnType::Boolean => DataType::Boolean,
-            ColumnType::SmallInt => DataType::Int16,
-            ColumnType::Integer => DataType::Int32,
-            ColumnType::BigInt => DataType::Int64,
-            ColumnType::Real => DataType::Float32,
-            ColumnType::Double => DataType::Float64,
-            // add a check if the scale is 0 and a small precision, keep it as an integer
-            ColumnType::Numeric(precision, scale) if *scale == 0 && *precision <= 9 => {
-                if *precision <= 2 {
-                    DataType::Int8
-                } else if *precision <= 4 {
-                    DataType::Int16
-                } else {
-                    DataType::Int32
-                }
-            }
-            // anything that is a real decimal or precision larger than 9
-            ColumnType::Numeric(precision, scale) => {
-                if *precision <= 9 {
-                    DataType::Decimal32(*precision as u8, *scale as i8)
-                } else if *precision <= 18 {
-                    DataType::Decimal64(*precision as u8, *scale as i8)
-                } else {
-                    DataType::Decimal128(*precision as u8, *scale as i8)
-                }
-            }
-            ColumnType::Text | ColumnType::Varchar(_) => DataType::Utf8,
-            ColumnType::Uuid => DataType::FixedSizeBinary(16),
-            ColumnType::Jsonb => DataType::Utf8,
-            ColumnType::Timestamp(unit) => DataType::Timestamp(unit.to_arrow_timeunit(), None),
-            ColumnType::TimestampTz(unit) => {
-                DataType::Timestamp(unit.to_arrow_timeunit(), Some("UTC".into()))
-            }
-            ColumnType::Date => DataType::Date32,
-            ColumnType::Bytea => DataType::Binary,
-            ColumnType::FixedSizeBinary(size) => DataType::FixedSizeBinary(*size),
-            ColumnType::Custom(_) => DataType::Binary,
+fn declared_type(source: &Field) -> Option<DataType> {
+    match source.extension_type_name() {
+        Some(ScaledInt::NAME) => {
+            scaled_int(source).map(|ext| decimal_datatype(ext.precision, ext.scale))
         }
+        Some(UtcTimestamp::NAME) => match source.data_type() {
+            DataType::Timestamp(unit, None) => Some(DataType::Timestamp(*unit, Some("UTC".into()))),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-// Parquet/Snowflake store some decimals with a physical int
-// Arrow cast sees these as ints and we lose the scale
-// which is why we test for int backed decimals and have variants to capture the scale
+fn is_uuid(field: &Field) -> bool {
+    field.extension_type_name() == Some(arrow_schema::extension::Uuid::NAME)
+}
+
+fn scaled_int(field: &Field) -> Option<ScaledInt> {
+    field.try_extension_type::<ScaledInt>().ok()
+}
+
+/// The transform that turns a `source` column into the `target` field, or `None` when the column
+/// passes through unchanged.
 pub fn build_arrow_transform_strategy(
-    source_logical: impl Into<ColumnType>,
-    target_logical: impl Into<ColumnType>,
-    source_physical: &DataType,
+    source: &Field,
+    target: &Field,
 ) -> Result<Option<ArrowColumnTransformStrategy>, anyhow::Error> {
-    let source_logical = source_logical.into();
-    let target_logical = target_logical.into();
-    let target_physical = target_logical.to_arrow_datatype();
-    // logical matching is for the outer context, physicals match so return
-    // only exception is numeric as it has multiple physical types
-    if source_physical == &target_physical && !matches!(source_logical, ColumnType::Numeric(_, _)) {
-        return Ok(None);
+    let (src, tgt) = (source.data_type(), target.data_type());
+    match (src, tgt) {
+        (
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView,
+            DataType::FixedSizeBinary(16),
+        ) if is_uuid(target) => Ok(Some(ArrowColumnTransformStrategy::Custom(
+            ArrowCustomTransform::Uuid,
+        ))),
+        (_, DataType::FixedSizeBinary(16)) if is_uuid(target) && src != tgt => Err(
+            anyhow::anyhow!("column '{}' cannot become a uuid from {src}", source.name()),
+        ),
+        (
+            DataType::FixedSizeBinary(16),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) if is_uuid(source) => Ok(Some(ArrowColumnTransformStrategy::Custom(
+            ArrowCustomTransform::UuidToString {
+                target_type: tgt.clone(),
+            },
+        ))),
+        _ => match scaled_int(source) {
+            Some(ext) if ext.scale > 0 => scaled_int_strategy(source, ext, tgt),
+            _ if src == tgt => Ok(None),
+            _ => arrow_cast(source, tgt),
+        },
     }
+}
 
-    match (source_logical, target_logical) {
-        // uuid logic from string or binary
-        (_, ColumnType::Uuid) => match source_physical {
-            DataType::Utf8 | DataType::LargeUtf8 => Ok(Some(ArrowColumnTransformStrategy::Custom(
-                ArrowCustomTransform::Uuid,
-            ))),
-            DataType::FixedSizeBinary(16) => Ok(None),
-            _ => Err(anyhow::anyhow!(
-                "Unsupported source physical type for UUID target"
-            )),
-        },
-        // uuid going back to string
-        (ColumnType::Uuid, ColumnType::Text | ColumnType::Varchar(_)) => match source_physical {
-            DataType::FixedSizeBinary(16) => Ok(Some(ArrowColumnTransformStrategy::Custom(
-                ArrowCustomTransform::UuidToString,
-            ))),
-            _ => Err(anyhow::anyhow!(
-                "Unsupported source physical type for UUID to string"
-            )),
-        },
-        // logical numeric type has the most rules
-        (ColumnType::Numeric(p, s), target) if s > 0 => {
-            // decimals can have an integer physical type
-            let is_int_backed = matches!(
-                source_physical,
-                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-            );
-
-            match target {
-                // do not cast from scale > 0 to integer
-                ColumnType::SmallInt | ColumnType::Integer | ColumnType::BigInt => Err(
-                    anyhow::anyhow!("Cannot cast numeric with scale > 0 to integer"),
-                ),
-                // numeric and the physical type is the same, nothing to do
-                ColumnType::Numeric(_, _) if source_physical == &target_physical => Ok(None),
-                // if it is int backed then we just want to tell arrow to use the int values but as decimals
-                // only works if scale is exactly the same
-                ColumnType::Numeric(p, scale) if is_int_backed && s == scale => Ok(Some(
-                    ArrowColumnTransformStrategy::Custom(ArrowCustomTransform::IntToDecimal {
-                        precision: p as u8,
-                        scale: s as i8,
-                        target_type: target_physical,
-                    }),
-                )),
-                // we need to cast to a double so we need the scale to divide the int
-                ColumnType::Double if is_int_backed => Ok(Some(
-                    ArrowColumnTransformStrategy::Custom(ArrowCustomTransform::Double { scale: s }),
-                )),
-                // nothing matched and we have an integer, just turn it into a decimal128
-                // so that arrow can cast it to the target type
-                _ if is_int_backed => Ok(Some(ArrowColumnTransformStrategy::Custom(
-                    ArrowCustomTransform::RescaleDecimal {
-                        precision: p as u8,
-                        scale: s as i8,
-                        target_type: target_physical,
-                    },
-                ))),
-                // if we are here and arrow can cast it, let it cast it
-                _ if arrow::compute::can_cast_types(source_physical, &target_physical) => {
-                    Ok(Some(ArrowColumnTransformStrategy::ArrowCast {
-                        target_type: target_physical,
-                    }))
-                }
-                _ => Err(anyhow::anyhow!(
-                    "Unsupported cast from Numeric to {:?}",
-                    target
-                )),
-            }
+/// An integer column holding a decimal already multiplied by 10^scale.
+fn scaled_int_strategy(
+    source: &Field,
+    ext: ScaledInt,
+    tgt: &DataType,
+) -> Result<Option<ArrowColumnTransformStrategy>, anyhow::Error> {
+    match tgt {
+        DataType::Decimal32(_, target_scale)
+        | DataType::Decimal64(_, target_scale)
+        | DataType::Decimal128(_, target_scale)
+        | DataType::Decimal256(_, target_scale)
+            if *target_scale == ext.scale =>
+        {
+            Ok(Some(ArrowColumnTransformStrategy::Custom(
+                ArrowCustomTransform::IntToDecimal {
+                    scale: ext.scale,
+                    target_type: tgt.clone(),
+                },
+            )))
         }
-        // numeric with scale 0 is an integer, check for physical match
-        (ColumnType::Numeric(_, s), _) if s == 0 && source_physical == &target_physical => Ok(None),
-        _ if arrow::compute::can_cast_types(source_physical, &target_physical) => {
-            Ok(Some(ArrowColumnTransformStrategy::ArrowCast {
-                target_type: target_physical,
-            }))
+        DataType::Float64 => Ok(Some(ArrowColumnTransformStrategy::Custom(
+            ArrowCustomTransform::Double {
+                scale: ext.scale.into(),
+            },
+        ))),
+        _ if arrow::compute::can_cast_types(
+            &DataType::Decimal128(ext.precision, ext.scale),
+            tgt,
+        ) =>
+        {
+            Ok(Some(ArrowColumnTransformStrategy::Custom(
+                ArrowCustomTransform::RescaleDecimal {
+                    precision: ext.precision,
+                    scale: ext.scale,
+                    target_type: tgt.clone(),
+                },
+            )))
         }
         _ => Err(anyhow::anyhow!(
-            "Unsupported source logical type for target"
+            "column '{}' cannot cast from decimal({}, {}) to {tgt}",
+            source.name(),
+            ext.precision,
+            ext.scale
+        )),
+    }
+}
+
+fn arrow_cast(
+    source: &Field,
+    tgt: &DataType,
+) -> Result<Option<ArrowColumnTransformStrategy>, anyhow::Error> {
+    match arrow::compute::can_cast_types(source.data_type(), tgt) {
+        true => Ok(Some(ArrowColumnTransformStrategy::ArrowCast {
+            target_type: tgt.clone(),
+        })),
+        false => Err(anyhow::anyhow!(
+            "column '{}' cannot cast from {} to {tgt}",
+            source.name(),
+            source.data_type()
         )),
     }
 }
@@ -271,21 +257,25 @@ fn apply_custom_transform(
     transform: &ArrowCustomTransform,
 ) -> Result<ArrayRef, anyhow::Error> {
     match transform {
-        ArrowCustomTransform::Uuid => {
-            let string_arr = col
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| anyhow::anyhow!("Failed to downcast column to StringArray"))?;
-            Ok(string_to_uuid_array(string_arr)?)
-        }
-        ArrowCustomTransform::UuidToString => {
-            let uuid_arr = col
-                .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Failed to downcast column to FixedSizeBinaryArray")
-                })?;
-            Ok(uuid_to_string_array(uuid_arr))
+        ArrowCustomTransform::Uuid => match col.data_type() {
+            DataType::Utf8 => string_to_uuid_array(col.as_string::<i32>()),
+            DataType::LargeUtf8 => string_to_uuid_array(col.as_string::<i64>()),
+            DataType::Utf8View => string_to_uuid_array(col.as_string_view()),
+            DataType::Binary => binary_to_uuid_array(col.as_binary::<i32>()),
+            DataType::LargeBinary => binary_to_uuid_array(col.as_binary::<i64>()),
+            DataType::BinaryView => binary_to_uuid_array(col.as_binary_view()),
+            dt => Err(anyhow::anyhow!(
+                "uuid expects a string or binary column, found {dt}"
+            )),
+        },
+        ArrowCustomTransform::UuidToString { target_type } => {
+            let uuid_arr = col.as_fixed_size_binary_opt().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "uuid to string expects a fixed size binary column, found {}",
+                    col.data_type()
+                )
+            })?;
+            uuid_to_string_array(uuid_arr, target_type)
         }
         ArrowCustomTransform::Double { scale } => int_to_double_array(col, *scale),
         ArrowCustomTransform::RescaleDecimal {
@@ -293,22 +283,20 @@ fn apply_custom_transform(
             scale,
             target_type,
         } => rescale_decimal_array(col, *precision, *scale, target_type),
-        ArrowCustomTransform::IntToDecimal {
-            precision,
-            scale,
-            target_type,
-        } => int_to_decimal_arrow_cast(col, *precision, *scale, target_type),
+        ArrowCustomTransform::IntToDecimal { scale, target_type } => {
+            int_to_decimal_arrow_cast(col, *scale, target_type)
+        }
     }
 }
 
-pub fn string_to_uuid_array(
-    source: &StringArray,
-) -> Result<Arc<FixedSizeBinaryArray>, anyhow::Error> {
+pub fn string_to_uuid_array<'a, S: StringArrayType<'a>>(
+    source: S,
+) -> Result<ArrayRef, anyhow::Error> {
     let num_rows = source.len();
     let mut values = vec![0u8; num_rows * 16];
 
     for i in 0..num_rows {
-        if !source.is_null(i) {
+        if source.is_valid(i) {
             let uuid = uuid::Uuid::parse_str(source.value(i))
                 .with_context(|| format!("invalid UUID at row {}: {:?}", i, source.value(i)))?;
             values[i * 16..(i + 1) * 16].copy_from_slice(uuid.as_bytes());
@@ -322,71 +310,96 @@ pub fn string_to_uuid_array(
     ))
 }
 
-pub fn uuid_to_string_array(source: &FixedSizeBinaryArray) -> ArrayRef {
-    let result: StringArray = (0..source.len())
-        .map(|i| {
-            if source.is_null(i) {
-                None
-            } else {
-                Some(uuid::Uuid::from_bytes_ref(source.value(i).try_into().unwrap()).to_string())
+pub fn binary_to_uuid_array<'a, B: BinaryArrayType<'a>>(
+    source: B,
+) -> Result<ArrayRef, anyhow::Error> {
+    let num_rows = source.len();
+    let mut values = vec![0u8; num_rows * 16];
+
+    for i in 0..num_rows {
+        if source.is_valid(i) {
+            let bytes = source.value(i);
+            match bytes.len() {
+                16 => values[i * 16..(i + 1) * 16].copy_from_slice(bytes),
+                len => {
+                    return Err(anyhow::anyhow!(
+                        "uuid expects 16 bytes at row {i}, found {len}"
+                    ));
+                }
             }
-        })
-        .collect();
-    Arc::new(result)
+        }
+    }
+
+    let nulls = source.nulls().cloned();
+    Ok(Arc::new(
+        FixedSizeBinaryArray::try_new(16, Buffer::from(values), nulls)
+            .context("failed to build UUID FixedSizeBinaryArray")?,
+    ))
+}
+
+const UUID_STR_LEN: usize = uuid::fmt::Hyphenated::LENGTH;
+
+pub fn uuid_to_string_array(
+    source: &FixedSizeBinaryArray,
+    target_type: &DataType,
+) -> Result<ArrayRef, anyhow::Error> {
+    let mut buf = vec![0u8; source.len() * UUID_STR_LEN];
+    for (i, chunk) in buf.as_chunks_mut::<UUID_STR_LEN>().0.iter_mut().enumerate() {
+        if source.is_valid(i) {
+            let uuid = uuid::Uuid::from_slice(source.value(i))
+                .with_context(|| format!("invalid UUID bytes at row {i}"))?;
+            uuid.hyphenated().encode_lower(chunk);
+        }
+    }
+    let text = std::str::from_utf8(&buf).context("uuid encoding produced invalid UTF-8")?;
+    let strs = (0..source.len()).map(|i| {
+        source
+            .is_valid(i)
+            .then(|| &text[i * UUID_STR_LEN..(i + 1) * UUID_STR_LEN])
+    });
+    match target_type {
+        DataType::Utf8 => Ok(Arc::new(StringArray::from_iter(strs))),
+        DataType::LargeUtf8 => Ok(Arc::new(LargeStringArray::from_iter(strs))),
+        DataType::Utf8View => Ok(Arc::new(StringViewArray::from_iter(strs))),
+        dt => Err(anyhow::anyhow!(
+            "uuid to string expects a string target, found {dt}"
+        )),
+    }
 }
 
 pub fn int_to_decimal_arrow_cast(
     source: &ArrayRef,
-    precision: u8,
     scale: i8,
     target_type: &DataType,
 ) -> Result<ArrayRef, anyhow::Error> {
-    // match on type and then tell arrow that the int array is actually a decimal array
-    // we run this unsafe as we know that the values have to fit inside of the decimal no matter the precision
-    let (intermediate_type, decimal_arr): (DataType, ArrayRef) = match source.data_type() {
-        DataType::Int8 | DataType::Int16 => {
-            let int32_arr = arrow::compute::cast(source, &DataType::Int32)?;
-            let arrow_dec = DataType::Decimal32(precision, scale);
-            let array_data = int32_arr.to_data();
-            let decimal_data = unsafe {
-                array_data
-                    .into_builder()
-                    .data_type(arrow_dec.clone())
-                    .build_unchecked()
-            };
-            (arrow_dec, Arc::new(Decimal32Array::from(decimal_data)))
-        }
-        DataType::Int32 => {
-            let arrow_dec = DataType::Decimal32(precision, scale);
-            let array_data = source.to_data();
-            let decimal_data = unsafe {
-                array_data
-                    .into_builder()
-                    .data_type(arrow_dec.clone())
-                    .build_unchecked()
-            };
-            (arrow_dec, Arc::new(Decimal32Array::from(decimal_data)))
-        }
-        DataType::Int64 => {
-            let arrow_dec = DataType::Decimal64(precision, scale);
-            let array_data = source.to_data();
-            let decimal_data = unsafe {
-                array_data
-                    .into_builder()
-                    .data_type(arrow_dec.clone())
-                    .build_unchecked()
-            };
-            (arrow_dec, Arc::new(Decimal64Array::from(decimal_data)))
-        }
-        _ => {
+    // relabel the integers as decimals of the same width; the values are already scaled
+    let decimal_arr: ArrayRef = match source.data_type() {
+        DataType::Int8 | DataType::Int16 => Arc::new(
+            arrow::compute::cast(source, &DataType::Int32)?
+                .as_primitive::<Int32Type>()
+                .reinterpret_cast::<Decimal32Type>()
+                .with_precision_and_scale(DECIMAL32_MAX_PRECISION, scale)?,
+        ),
+        DataType::Int32 => Arc::new(
+            source
+                .as_primitive::<Int32Type>()
+                .reinterpret_cast::<Decimal32Type>()
+                .with_precision_and_scale(DECIMAL32_MAX_PRECISION, scale)?,
+        ),
+        DataType::Int64 => Arc::new(
+            source
+                .as_primitive::<Int64Type>()
+                .reinterpret_cast::<Decimal64Type>()
+                .with_precision_and_scale(DECIMAL64_MAX_PRECISION, scale)?,
+        ),
+        dt => {
             return Err(anyhow::anyhow!(
-                "Unsupported source type for int_to_decimal: {:?}",
-                source.data_type()
+                "int to decimal expects an integer column, found {dt}"
             ));
         }
     };
 
-    if &intermediate_type == target_type {
+    if decimal_arr.data_type() == target_type {
         return Ok(decimal_arr);
     }
     // arrow cast will now take the correct action and return the correct value
@@ -469,30 +482,83 @@ pub fn int_to_double_array(source: &ArrayRef, scale: i32) -> Result<ArrayRef, an
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{ArrayRef, Decimal128Array, Int32Array};
+    use crate::Varchar;
+    use arrow_array::{
+        ArrayRef, BinaryArray, BinaryViewArray, Decimal32Array, Decimal64Array, Decimal128Array,
+        Int32Array, LargeBinaryArray,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use tracing::debug;
     use uuid::Uuid;
 
+    #[test]
+    fn is_uuid_reads_the_extension_not_the_storage() {
+        let plain = Field::new("a", DataType::FixedSizeBinary(16), true);
+        let uuid = plain
+            .clone()
+            .with_extension_type(arrow_schema::extension::Uuid);
+        assert!(!is_uuid(&plain));
+        assert!(is_uuid(&uuid));
+    }
+
+    const UUID_STR: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+
+    fn uuid_bytes() -> ArrayRef {
+        let uuid = Uuid::parse_str(UUID_STR).unwrap();
+        Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                vec![Some(uuid.as_bytes().as_slice()), None].into_iter(),
+                16,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn int_to_decimal_accepts_values_above_the_intermediate_precision() {
+        // 10 digits in an Int32: past Decimal32's 9, as a scaled int can carry
+        let col: ArrayRef = Arc::new(Int32Array::from(vec![Some(i32::MAX), None]));
+        let target = DataType::Decimal64(12, 2);
+        let result = int_to_decimal_arrow_cast(&col, 2, &target).unwrap();
+        let expected =
+            Decimal64Array::from(vec![Some(i32::MAX as i64), None]).with_data_type(target);
+        assert_eq!(result.as_ref(), &expected as &dyn Array);
+    }
+
+    #[test]
+    fn int_to_decimal_widens_int64_to_decimal128() {
+        let col: ArrayRef = Arc::new(Int64Array::from(vec![Some(i64::MAX), None]));
+        let target = DataType::Decimal128(38, 5);
+        let result = int_to_decimal_arrow_cast(&col, 5, &target).unwrap();
+        let expected =
+            Decimal128Array::from(vec![Some(i64::MAX as i128), None]).with_data_type(target);
+        assert_eq!(result.as_ref(), &expected as &dyn Array);
+    }
+
+    fn uuid_field() -> Field {
+        Field::new("a", DataType::FixedSizeBinary(16), true)
+            .with_extension_type(arrow_schema::extension::Uuid)
+    }
+
+    fn scaled_field(data_type: DataType, precision: u8, scale: i8) -> Field {
+        Field::new("a", data_type, true).with_extension_type(ScaledInt { precision, scale })
+    }
+
+    fn field(data_type: DataType) -> Field {
+        Field::new("a", data_type, true)
+    }
+
     fn assert_transform(
-        source_logical: ColumnType,
-        target_logical: ColumnType,
-        source_physical: DataType,
+        source: Field,
+        target: Field,
         source_col: ArrayRef,
         expected_col: ArrayRef,
     ) {
-        let strategy = build_arrow_transform_strategy(
-            source_logical,
-            target_logical.clone(),
-            &source_physical,
-        )
-        .unwrap();
+        let strategy = build_arrow_transform_strategy(&source, &target).unwrap();
         debug!("Strategy {:?}", strategy);
 
-        let target_physical = target_logical.to_arrow_datatype();
-
-        let source_schema = Arc::new(Schema::new(vec![Field::new("a", source_physical, true)]));
-        let target_schema = Arc::new(Schema::new(vec![Field::new("a", target_physical, true)]));
+        let source_schema = Arc::new(Schema::new(vec![source]));
+        let target_schema = Arc::new(Schema::new(vec![target]));
 
         let batch = RecordBatch::try_new(source_schema, vec![source_col]).unwrap();
         let result = transform_batch(&batch, &[strategy], target_schema).unwrap();
@@ -502,9 +568,8 @@ mod tests {
     #[test]
     fn test_transform_identity_int32() {
         assert_transform(
-            ColumnType::Integer,
-            ColumnType::Integer,
-            DataType::Int32,
+            field(DataType::Int32),
+            field(DataType::Int32),
             Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
             Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])),
         );
@@ -517,9 +582,8 @@ mod tests {
         let bytes1 = uuid1.as_bytes();
         let bytes2 = uuid2.as_bytes();
         assert_transform(
-            ColumnType::Text,
-            ColumnType::Uuid,
-            DataType::Utf8,
+            field(DataType::Utf8),
+            uuid_field(),
             Arc::new(StringArray::from(vec![
                 Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
                 Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12"),
@@ -543,9 +607,8 @@ mod tests {
         let bytes1 = uuid1.as_bytes();
         let bytes2 = uuid2.as_bytes();
         assert_transform(
-            ColumnType::Uuid,
-            ColumnType::Text,
-            DataType::FixedSizeBinary(16),
+            uuid_field(),
+            field(DataType::Utf8),
             Arc::new(
                 FixedSizeBinaryArray::try_from(vec![
                     Some(bytes1.as_slice()),
@@ -563,11 +626,87 @@ mod tests {
     }
 
     #[test]
+    fn planner_parses_strings_and_binary_into_uuid() {
+        let uuid = Uuid::parse_str(UUID_STR).unwrap();
+        let bytes = uuid.as_bytes().as_slice();
+        let sources: [ArrayRef; 6] = [
+            Arc::new(StringArray::from(vec![Some(UUID_STR), None])),
+            Arc::new(LargeStringArray::from(vec![Some(UUID_STR), None])),
+            Arc::new(StringViewArray::from(vec![Some(UUID_STR), None])),
+            Arc::new(BinaryArray::from(vec![Some(bytes), None])),
+            Arc::new(LargeBinaryArray::from(vec![Some(bytes), None])),
+            Arc::new(BinaryViewArray::from(vec![Some(bytes), None])),
+        ];
+        for col in sources {
+            assert_transform(
+                field(col.data_type().clone()),
+                uuid_field(),
+                col,
+                uuid_bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn planner_rejects_binary_that_is_not_16_bytes() {
+        let col: ArrayRef = Arc::new(BinaryArray::from(vec![Some([1u8, 2, 3].as_slice())]));
+        let strategy = build_arrow_transform_strategy(&field(DataType::Binary), &uuid_field())
+            .unwrap()
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field(DataType::Binary)])),
+            vec![col],
+        )
+        .unwrap();
+        let target = Arc::new(Schema::new(vec![uuid_field()]));
+        assert!(transform_batch(&batch, &[Some(strategy)], target).is_err());
+    }
+
+    #[test]
+    fn planner_relabels_unmarked_fixed_size_binary_as_uuid() {
+        let strategy =
+            build_arrow_transform_strategy(&field(DataType::FixedSizeBinary(16)), &uuid_field());
+        assert_eq!(strategy.unwrap(), None);
+    }
+
+    #[test]
+    fn planner_rejects_other_types_into_uuid() {
+        for dt in [DataType::FixedSizeBinary(8), DataType::Int64] {
+            assert!(
+                build_arrow_transform_strategy(&field(dt.clone()), &uuid_field()).is_err(),
+                "{dt}"
+            );
+        }
+    }
+
+    #[test]
+    fn planner_formats_uuid_into_every_string_type() {
+        let expected: [ArrayRef; 3] = [
+            Arc::new(StringArray::from(vec![Some(UUID_STR), None])),
+            Arc::new(LargeStringArray::from(vec![Some(UUID_STR), None])),
+            Arc::new(StringViewArray::from(vec![Some(UUID_STR), None])),
+        ];
+        for expected in expected {
+            assert_transform(
+                uuid_field(),
+                field(expected.data_type().clone()),
+                uuid_bytes(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn planner_rejects_unmarked_fixed_size_binary_into_string() {
+        let source = field(DataType::FixedSizeBinary(16));
+        assert!(build_arrow_transform_strategy(&source, &field(DataType::Utf8)).is_err());
+    }
+
+    #[test]
     fn test_transform_bigint_to_float() {
         assert_transform(
-            ColumnType::Numeric(18, 2),
-            ColumnType::Double,
-            DataType::Int64,
+            scaled_field(DataType::Int64, 18, 2),
+            field(DataType::Float64),
             Arc::new(Int64Array::from(vec![
                 Some(100),
                 Some(200),
@@ -586,9 +725,8 @@ mod tests {
     #[test]
     fn test_transform_arrow_string() {
         assert_transform(
-            ColumnType::Varchar(10),
-            ColumnType::Integer,
-            DataType::Utf8,
+            field(DataType::Utf8),
+            field(DataType::Int32),
             Arc::new(StringArray::from(vec![Some("1"), Some("2"), None])),
             Arc::new(Int32Array::from(vec![Some(1), Some(2), None])),
         );
@@ -598,9 +736,8 @@ mod tests {
     fn test_transform_arrow_cast_numeric() {
         // this should widen the bits as the precision increases, but not the scale
         assert_transform(
-            ColumnType::Numeric(9, 2),
-            ColumnType::Numeric(18, 2),
-            DataType::Int32,
+            scaled_field(DataType::Int32, 9, 2),
+            field(DataType::Decimal64(18, 2)),
             Arc::new(Int32Array::from(vec![
                 Some(100),
                 Some(200),
@@ -615,9 +752,8 @@ mod tests {
 
         // this should compact the bits as the precision decreases, but not the scale
         assert_transform(
-            ColumnType::Numeric(18, 2),
-            ColumnType::Numeric(9, 2),
-            DataType::Int64,
+            scaled_field(DataType::Int64, 18, 2),
+            field(DataType::Decimal32(9, 2)),
             Arc::new(Int64Array::from(vec![
                 Some(100),
                 Some(200),
@@ -636,9 +772,8 @@ mod tests {
         // rescale is used to go from numeric to pretty much any other type
         // we let the arrow cast do the transform
         assert_transform(
-            ColumnType::Numeric(9, 2),
-            ColumnType::Text,
-            DataType::Int32,
+            scaled_field(DataType::Int32, 9, 2),
+            field(DataType::Utf8),
             Arc::new(Int32Array::from(vec![
                 Some(100),
                 Some(200),
@@ -657,9 +792,8 @@ mod tests {
     #[test_log::test]
     fn test_decimal_to_decimal_int_source() {
         assert_transform(
-            ColumnType::Numeric(38, 5),
-            ColumnType::Numeric(38, 5),
-            DataType::Int64,
+            scaled_field(DataType::Int64, 38, 5),
+            field(DataType::Decimal128(38, 5)),
             Arc::new(Int64Array::from(vec![
                 Some(1234500000),
                 Some(6789000000),
@@ -675,9 +809,8 @@ mod tests {
     #[test_log::test]
     fn test_decimal_to_decimal_int_diff_scale() {
         assert_transform(
-            ColumnType::Numeric(38, 5),
-            ColumnType::Numeric(38, 2),
-            DataType::Int64,
+            scaled_field(DataType::Int64, 38, 5),
+            field(DataType::Decimal128(38, 2)),
             Arc::new(Int64Array::from(vec![
                 Some(1234500000),
                 Some(6789000000),
@@ -690,9 +823,8 @@ mod tests {
         );
         // now try a different precision
         assert_transform(
-            ColumnType::Numeric(38, 5),
-            ColumnType::Numeric(18, 2),
-            DataType::Int64,
+            scaled_field(DataType::Int64, 38, 5),
+            field(DataType::Decimal64(18, 2)),
             Arc::new(Int64Array::from(vec![
                 Some(1234500000),
                 Some(6789000000),
@@ -705,12 +837,154 @@ mod tests {
         )
     }
 
+    #[test]
+    fn planner_relabels_scaled_int_into_matching_decimal() {
+        assert_transform(
+            scaled_field(DataType::Int32, 9, 2),
+            field(DataType::Decimal32(9, 2)),
+            Arc::new(Int32Array::from(vec![Some(12345), None])),
+            Arc::new(
+                Decimal32Array::from(vec![Some(12345), None])
+                    .with_data_type(DataType::Decimal32(9, 2)),
+            ),
+        );
+    }
+
+    #[test]
+    fn default_target_is_the_decimal_a_scaled_int_declares() {
+        let target = default_target(&scaled_field(DataType::Int16, 5, 0));
+        assert_eq!(target.data_type(), &DataType::Decimal32(5, 0));
+        assert_eq!(target.extension_type_name(), None);
+
+        let target = default_target(&scaled_field(DataType::Int64, 38, 2));
+        assert_eq!(target.data_type(), &DataType::Decimal128(38, 2));
+    }
+
+    #[test]
+    fn default_target_is_the_utc_timestamp_a_utc_extension_declares() {
+        let source = Field::new(
+            "ts",
+            DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, None),
+            true,
+        )
+        .with_extension_type(UtcTimestamp);
+        let target = default_target(&source);
+        assert_eq!(
+            target.data_type(),
+            &DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, Some("UTC".into()))
+        );
+        assert_eq!(target.extension_type_name(), None);
+    }
+
+    #[test]
+    fn default_target_keeps_metadata_besides_the_extension() {
+        let source = scaled_field(DataType::Int64, 12, 5);
+        let mut metadata = source.metadata().clone();
+        metadata.insert("logicalType", "FIXED");
+        let target = default_target(&source.with_metadata(metadata));
+        assert_eq!(
+            target.metadata(),
+            &arrow_schema::Metadata::from([("logicalType", "FIXED")])
+        );
+    }
+
+    #[test]
+    fn default_target_leaves_an_undeclared_field_unchanged() {
+        let sources = [
+            field(DataType::Decimal128(5, 2)),
+            field(DataType::Utf8).with_extension_type(Varchar { length: 50 }),
+            field(DataType::FixedSizeBinary(16)).with_extension_type(arrow_schema::extension::Uuid),
+            field(DataType::Int8),
+        ];
+        for source in sources {
+            assert_eq!(default_target(&source), source);
+        }
+    }
+
+    #[test]
+    fn decimal_datatype_picks_the_narrowest_storage() {
+        assert_eq!(decimal_datatype(9, 0), DataType::Decimal32(9, 0));
+        assert_eq!(decimal_datatype(10, 0), DataType::Decimal64(10, 0));
+        assert_eq!(decimal_datatype(18, 2), DataType::Decimal64(18, 2));
+        assert_eq!(decimal_datatype(19, 2), DataType::Decimal128(19, 2));
+        assert_eq!(decimal_datatype(38, 2), DataType::Decimal128(38, 2));
+        assert_eq!(decimal_datatype(39, 2), DataType::Decimal256(39, 2));
+    }
+
+    #[test]
+    fn planner_truncates_scaled_int_into_integer() {
+        assert_transform(
+            scaled_field(DataType::Int64, 12, 5),
+            field(DataType::Int32),
+            Arc::new(Int64Array::from(vec![Some(1234567), None])),
+            Arc::new(Int32Array::from(vec![Some(12), None])),
+        );
+    }
+
+    #[test]
+    fn planner_truncates_scaled_int_into_its_own_storage_type() {
+        assert_transform(
+            scaled_field(DataType::Int32, 9, 2),
+            field(DataType::Int32),
+            Arc::new(Int32Array::from(vec![Some(12345), None])),
+            Arc::new(Int32Array::from(vec![Some(123), None])),
+        );
+    }
+
+    // 12.34567, -12.34567, 12.34500
+    fn scale5_values() -> Vec<Option<i64>> {
+        vec![Some(1234567), Some(-1234567), Some(1234500), None]
+    }
+
+    #[test]
+    fn planner_truncates_toward_zero_into_integer() {
+        let expected: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(12), Some(-12), Some(12), None]));
+        assert_transform(
+            scaled_field(DataType::Int64, 12, 5),
+            field(DataType::Int32),
+            Arc::new(Int64Array::from(scale5_values())),
+            expected.clone(),
+        );
+        assert_transform(
+            field(DataType::Decimal128(12, 5)),
+            field(DataType::Int32),
+            Arc::new(
+                Decimal128Array::from_iter(scale5_values().into_iter().map(|v| v.map(i128::from)))
+                    .with_data_type(DataType::Decimal128(12, 5)),
+            ),
+            expected,
+        );
+    }
+
+    #[test]
+    fn planner_rounds_half_away_from_zero_into_smaller_scale_decimal() {
+        let expected: ArrayRef = Arc::new(
+            Decimal64Array::from(vec![Some(1235), Some(-1235), Some(1235), None])
+                .with_data_type(DataType::Decimal64(10, 2)),
+        );
+        assert_transform(
+            scaled_field(DataType::Int64, 12, 5),
+            field(DataType::Decimal64(10, 2)),
+            Arc::new(Int64Array::from(scale5_values())),
+            expected.clone(),
+        );
+        assert_transform(
+            field(DataType::Decimal128(12, 5)),
+            field(DataType::Decimal64(10, 2)),
+            Arc::new(
+                Decimal128Array::from_iter(scale5_values().into_iter().map(|v| v.map(i128::from)))
+                    .with_data_type(DataType::Decimal128(12, 5)),
+            ),
+            expected,
+        );
+    }
+
     #[test_log::test]
     fn test_numeric_precision1_scale0_int8_no_transform() {
         assert_transform(
-            ColumnType::Numeric(1, 0),
-            ColumnType::Numeric(1, 0),
-            DataType::Int8,
+            scaled_field(DataType::Int8, 1, 0),
+            field(DataType::Int8),
             Arc::new(Int8Array::from(vec![Some(1), Some(0), None])),
             Arc::new(Int8Array::from(vec![Some(1), Some(0), None])),
         );
@@ -719,9 +993,8 @@ mod tests {
     #[test_log::test]
     fn test_numeric_precision4_scale0_int8_widens() {
         assert_transform(
-            ColumnType::Numeric(4, 0),
-            ColumnType::Numeric(4, 0),
-            DataType::Int8,
+            scaled_field(DataType::Int8, 4, 0),
+            field(DataType::Int16),
             Arc::new(Int8Array::from(vec![Some(1), Some(0), None])),
             Arc::new(Int16Array::from(vec![Some(1), Some(0), None])),
         );
